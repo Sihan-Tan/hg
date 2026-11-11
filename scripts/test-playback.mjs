@@ -14,14 +14,14 @@ import { createServer as createViteServer } from "vite";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const { values: args } = parseArgs({ options: {
   "media-dir": { type: "string" }, output: { type: "string" }, "browser-executable": { type: "string" },
-  scenarios: { type: "string", default: "seek,legacy,stall,lifecycle,mms" }, help: { type: "boolean" },
+  scenarios: { type: "string", default: "seek,legacy,stall,lifecycle,mms,startup" }, help: { type: "boolean" },
 } });
 if (args.help) {
-  console.log("pnpm test:playback [--media-dir DIR] [--output NEW_DIR] [--browser-executable PATH] [--scenarios seek,legacy,stall,lifecycle,mms]");
+  console.log("pnpm test:playback [--media-dir DIR] [--output NEW_DIR] [--browser-executable PATH] [--scenarios seek,legacy,stall,lifecycle,mms,startup]");
   process.exit(0);
 }
 const scenarios = args.scenarios.split(",");
-assert(scenarios.length && scenarios.every(s => ["seek", "legacy", "stall", "lifecycle", "mms"].includes(s)), "Unknown scenario");
+assert(scenarios.length && scenarios.every(s => ["seek", "legacy", "stall", "lifecycle", "mms", "startup"].includes(s)), "Unknown scenario");
 const output = resolve(args.output || join(root, "test-results", "playback", new Date().toISOString().replace(/[:.]/g, "-")));
 await mkdir(dirname(output), { recursive: true });
 await mkdir(output); // Refuse to overwrite artifacts from an earlier run.
@@ -30,6 +30,21 @@ const report = { started: new Date().toISOString(), platform: process.platform, 
 let temporaryMedia, vite, media, browser;
 let nextRequest = 0;
 const requests = new Set();
+/** @type {{ delay_ms: number, cleared: Promise<void>, clear: () => void } | null} 分片故障注入状态 */
+let segmentFault = null;
+
+/**
+ * 让本地分片服务器在延迟后返回 502，模拟媒体节点持续不可达。
+ * @param {number} delay_ms 每个分片请求失败前的等待时间
+ * @returns {() => void} 解除故障；仍在等待的请求会立即按正常分片返回
+ */
+function injectSegmentFault(delay_ms) {
+  let release;
+  const cleared = new Promise(done => { release = done; });
+  const fault = { delay_ms, cleared, clear: () => { if (segmentFault === fault) segmentFault = null; release(); } };
+  segmentFault = fault;
+  return fault.clear;
+}
 
 async function serveMedia(dir) {
   const manifest = await readFile(join(dir, "list.m3u8"), "utf8");
@@ -48,8 +63,13 @@ async function serveMedia(dir) {
       } else if (url.pathname === "/seg") {
         fragment = basename(new URL(url.searchParams.get("u")).pathname);
         assert(/^seg\d+\.ts$/.test(fragment), "Unexpected fixture segment");
-        await new Promise(done => setTimeout(done, 120));
-        body = await readFile(join(dir, fragment)); kind = "video/mp2t";
+        const fault = segmentFault;
+        if (fault) await Promise.race([new Promise(done => setTimeout(done, fault.delay_ms)), fault.cleared]);
+        if (fault && segmentFault === fault) { status = 502; body = Buffer.from("fixture fault"); kind = "text/plain"; }
+        else {
+          await new Promise(done => setTimeout(done, 120));
+          body = await readFile(join(dir, fragment)); kind = "video/mp2t";
+        }
       } else { status = 404; body = Buffer.from("not found"); kind = "text/plain"; }
       bytes = body.length;
       res.writeHead(status, { "Content-Type": kind, "Content-Length": bytes, "Access-Control-Allow-Origin": "*" });
@@ -172,6 +192,44 @@ async function stallCheck(page) {
   await page.evaluate(() => window.playerSeekFixture.resumeBuffering());
   await waitLog(page, "seek.resumed");
   return { fault_injected: true, timeout_ms: timeout.data.elapsed_ms };
+}
+/**
+ * 起播阶段分片持续失败：应在约 10 秒后显示错误（共用播放器带重试入口），而不是一直转圈；
+ * 后台重试不中断，故障解除后自动恢复播放并清除错误。
+ * @param {import("playwright-core").Page} page 场景页面
+ * @returns {Promise<{ fault_injected: true, players: object[] }>} 各播放器的报错与恢复耗时
+ */
+async function startupFailureCheck(page) {
+  const players = [];
+  for (const legacy of [false, true]) {
+    // 每次失败 4 秒：原有逻辑要到致命错误并静默恢复 4 轮之后才报错，远超本场景时限。
+    const clearFault = injectSegmentFault(4000);
+    try {
+      const firstSegment = page.waitForRequest(req => new URL(req.url()).pathname === "/seg");
+      await page.goto(`${report.ui}/tests/player-seek.html?diagnostics=1&proxy=${encodeURIComponent(report.media)}${legacy ? "&legacy=1" : ""}`);
+      await firstSegment;
+      const started = performance.now();
+      const error = legacy ? page.getByText(/^networkError\/fragLoad/) : page.getByText("视频暂时无法加载");
+      await error.waitFor({ timeout: 20000 });
+      const error_shown_ms = Math.round(performance.now() - started);
+      assert(error_shown_ms >= 9500, `Startup error must not flash before the 10 s window (${error_shown_ms} ms)`);
+      assert.equal(await page.locator("video").evaluate(v => v.currentTime), 0, "Fault must keep the video from starting");
+      if (!legacy) {
+        assert.equal(await page.locator(".spinner").count(), 0, "Spinner must give way to the error overlay");
+        // 手动重试重新计时：故障仍在时不应立刻弹回报错层。
+        await page.getByRole("button", { name: "重新加载", exact: true }).click();
+        await error.waitFor({ state: "hidden" });
+        await page.waitForTimeout(2000);
+        assert.equal(await error.count(), 0, "Manual retry must restart the startup window");
+      }
+      clearFault();
+      const recovering = performance.now();
+      await page.waitForFunction(() => document.querySelector("video")?.currentTime > 1);
+      await error.waitFor({ state: "hidden" });
+      players.push({ player: legacy ? "legacy" : "feed", error_shown_ms, recovered_ms: Math.round(performance.now() - recovering) });
+    } finally { clearFault(); }
+  }
+  return { fault_injected: true, players };
 }
 async function managedMediaCheck(page) {
   // Chromium supplies real MSE decoding/buffering; only the MMS constructor and streaming
@@ -312,7 +370,7 @@ try {
     const result = { name, status: "running", started: new Date().toISOString() }; report.cases.push(result);
     let deadline;
     try {
-      const action = name === "seek" || name === "legacy" ? seekChecks(page, name === "legacy") : name === "stall" ? stallCheck(page) : name === "mms" ? managedMediaCheck(page) : lifecycleCheck(page);
+      const action = name === "seek" || name === "legacy" ? seekChecks(page, name === "legacy") : name === "stall" ? stallCheck(page) : name === "mms" ? managedMediaCheck(page) : name === "startup" ? startupFailureCheck(page) : lifecycleCheck(page);
       result.metrics = await Promise.race([action, new Promise((_, reject) => { deadline = setTimeout(() => reject(new Error("Scenario exceeded 45 seconds")), 45000); })]);
       assert.deepEqual(pageErrors, [], "Browser script errors");
       assert.deepEqual(externalRequests, [], "Unexpected external network requests");

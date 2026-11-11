@@ -3,6 +3,7 @@ import Hls from "hls.js";
 import { isLocalMedia, platform, playlist } from "../api";
 import { mediaResource, observeHls, usePlayerDiagnostics } from "../playbackDiagnostics";
 import { usePlaybackActivity } from "../usePlaybackActivity";
+import { watchStartupFailure } from "../startupFailure";
 
 export type VideoHandle = {
   el: () => HTMLVideoElement | null;
@@ -58,6 +59,8 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
   const hlsRef = useRef<Hls | null>(null);
   const recoverCountRef = useRef(0);
   const recoverTimerRef = useRef<number | null>(null);
+  /** 起播失败监视的重新计时函数；手动重试或页面重新激活时调用。 */
+  const rearmStartupRef = useRef<() => void>(() => {});
   const lastSizeRef = useRef({ w: 0, h: 0 });
   const [ready, setReady] = useState(false);
   const { trace, requestSeek } = usePlayerDiagnostics(videoRef, hlsRef, { ...diagnosticContext, active, resource: mediaResource(src) });
@@ -136,6 +139,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       const v = videoRef.current;
       if (!v) return;
       recoverCountRef.current = 0;
+      rearmStartupRef.current();
       const cur = v.currentTime || 0;
       if (hlsRef.current) {
         try {
@@ -210,6 +214,7 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
       });
       hlsRef.current = hls;
       observeHls(hls, trace);
+      rearmStartupRef.current = watchStartupFailure(hls, activity.isActive, (message) => onError?.(message));
       hls.loadSource(url);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -290,6 +295,8 @@ const VideoSurface = forwardRef<VideoHandle, Props>(function VideoSurface(
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [src]);
 
+  // 页面重新激活后重新计时，离开期间不算作起播失败时长
+  useEffect(() => { if (active) rearmStartupRef.current(); }, [active]);
   useEffect(() => { if (videoRef.current) videoRef.current.muted = muted; }, [muted]);
   useEffect(() => { if (videoRef.current) videoRef.current.volume = volume; }, [volume]);
   useEffect(() => { if (videoRef.current) videoRef.current.playbackRate = rate; }, [rate]);

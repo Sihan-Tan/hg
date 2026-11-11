@@ -3,6 +3,7 @@ import Hls from "hls.js";
 import { fmtTime, platform, playlist } from "../api";
 import { mediaResource, observeHls, usePlayerDiagnostics } from "../playbackDiagnostics";
 import { usePlaybackActivity } from "../usePlaybackActivity";
+import { watchStartupFailure } from "../startupFailure";
 import { useSeekInput } from "../useSeekInput";
 import PlaybackLock from "./PlaybackLock";
 import { ICompress, IExpand, ILockF, IPauseF, IPlayF, IVol, IVolMute } from "../icons";
@@ -31,6 +32,8 @@ export default function Player({
   const wrapRef = useRef<HTMLDivElement>(null);
   const hlsRef = useRef<Hls | null>(null);
   const recoverCountRef = useRef(0);
+  /** 起播失败监视的重新计时函数；页面重新激活时调用。 */
+  const rearmStartupRef = useRef<() => void>(() => {});
   const { trace, requestSeek } = usePlayerDiagnostics(videoRef, hlsRef, { view: "post_detail", ...diagnosticContext, active, resource: mediaResource(src) });
   const activity = usePlaybackActivity(videoRef, hlsRef, { active, autoPlay: !!autoPlay, src, trace });
   const [playing, setPlaying] = useState(false);
@@ -92,6 +95,7 @@ export default function Player({
       });
       hlsRef.current = hls;
       observeHls(hls, trace);
+      rearmStartupRef.current = watchStartupFailure(hls, activity.isActive, setErrMsg);
       hls.loadSource(url);
       hls.attachMedia(video);
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
@@ -141,6 +145,9 @@ export default function Player({
       if (hlsRef.current) { hlsRef.current.destroy(); hlsRef.current = null; }
     };
   }, [src, autoPlay]);
+
+  // 页面重新激活后重新计时，离开期间不算作起播失败时长
+  useEffect(() => { if (active) rearmStartupRef.current(); }, [active]);
 
   useEffect(() => {
     const video = videoRef.current;

@@ -4,8 +4,8 @@ on:
   workflow_dispatch:
     inputs:
       scenarios:
-        description: Comma-separated checks (seek,legacy,stall,lifecycle,mms)
-        default: seek,legacy,stall,lifecycle,mms
+        description: Comma-separated checks (seek,legacy,stall,lifecycle,mms,startup)
+        default: seek,legacy,stall,lifecycle,mms,startup
         required: true
 
 permissions:
