@@ -140,6 +140,7 @@ seg-b.ts?auth_key=1
         assert!(!out.contains("https://"));
         assert_eq!(plan.key.as_deref(), Some("https://cdn.example/v/key.bin?auth_key=1"));
         assert_eq!(plan.segments.len(), 2);
+        assert_eq!(plan.segments[0].file_name, "seg_0000.ts");
         assert!(plan.segments[1].url.contains("seg-b.ts"));
     }
 
