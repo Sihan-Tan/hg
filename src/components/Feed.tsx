@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { api, cover, fmt, fmtTime, isMobile } from "../api";
+import { api, cover, fmt, fmtTime, isMobile, LOCAL, playlist } from "../api";
 import type { Detail, Episode, Post, VideoCard } from "../types";
 import { useStore } from "../store";
 import { Avatar, Img, Sheet } from "./ui";
@@ -9,7 +9,10 @@ import PlayerControls from "./PlayerControls";
 import PlaybackLock from "./PlaybackLock";
 import { ArticlePanel, CommentsPanel, EpisodesPanel } from "./Panels";
 import { setBackHandler } from "../back";
-import { downloadsApi, localDownloadSrc, subscribeDownloadProgress, type DownloadStatus } from "../downloads";
+import {
+  downloadsApi, localDownloadSrc, subscribeDownloadProgress,
+  type DownloadStatus, type QualityInfo, type VariantInfo,
+} from "../downloads";
 import {
   IBack, IBoltF, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
   ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVol, IVolMute,
@@ -387,6 +390,43 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [curId, curEp, playTry]);
 
+  /* 清晰度：播放地址就绪后（非离线）拉取当前集可选档位，默认选中最高带宽 */
+  const [variantsState, setVariantsState] = useState<{ key: string; list: VariantInfo[] }>({ key: "", list: [] });
+  const [pickedBw, setPickedBw] = useState<{ key: string; bw: number } | null>(null);
+  /** 当前集已播放本地离线文件（此时无清晰度可选） */
+  const offline = playUrl.startsWith(`${LOCAL}/dl/`);
+  /** 当前集档位，按带宽从高到低排序 */
+  const variants = useMemo(
+    () => (variantsState.key === playKey ? [...variantsState.list].sort((a, b) => b.bandwidth - a.bandwidth) : []),
+    [variantsState, playKey],
+  );
+  const selectedVariant: VariantInfo | null =
+    variants.find((v) => pickedBw?.key === playKey && v.bandwidth === pickedBw.bw) ?? variants[0] ?? null;
+  const selectedQuality: QualityInfo | null = selectedVariant
+    ? { label: selectedVariant.label, bandwidth: selectedVariant.bandwidth, resolution: selectedVariant.resolution ?? null }
+    : null;
+  const hasPlayUrl = !!playUrl;
+  useEffect(() => {
+    if (!isDesktop || kind !== "video" || !curId || !hasPlayUrl || offline) return undefined;
+    let alive = true;
+    downloadsApi.qualities(curId, curEp)
+      .then((list) => { if (alive) setVariantsState({ key: playKey, list }); })
+      .catch(() => { if (alive) setVariantsState({ key: playKey, list: [] }); });
+    return () => { alive = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isDesktop, kind, playKey, hasPlayUrl, offline]);
+
+  /** 切换清晰度：用该档 url 重载播放，并尽量恢复当前进度 */
+  const onQuality = (bandwidth: number) => {
+    const v = variants.find((x) => x.bandwidth === bandwidth);
+    if (!v) return;
+    setPickedBw({ key: playKey, bw: bandwidth });
+    const t = videoRef.current?.el()?.currentTime ?? time;
+    resumeRef.current = t > 1 ? { key: playKey, t } : null;
+    setWaiting(true);
+    setPlayUrls((m) => ({ ...m, [playKey]: playlist(v.url) }));
+  };
+
   /* 桌面下载按钮：跟踪当前 curId/curEp 的下载状态与进度 */
   const [dl, setDl] = useState<{ taskId: string; status: DownloadStatus; progress: number } | null>(null);
   const dlTaskRef = useRef("");
@@ -416,20 +456,30 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
   const onDownload = async () => {
     if (!curId) return;
     try {
-      const r = await downloadsApi.start(curId, curEp, meta.title, meta.cover || null);
-      if (r.already_completed) {
-        toast("已下载，前往下载页", "info");
-        push({ kind: "downloads" });
+      const r = await downloadsApi.enqueue(curId, [curEp], meta.title, meta.cover || null, selectedQuality);
+      if (r.enqueued.length) {
+        dlTaskRef.current = r.enqueued[0];
+        setDl({ taskId: r.enqueued[0], status: "queued", progress: 0 });
+        toast("已加入下载队列", "ok");
         return;
       }
-      dlTaskRef.current = r.task_id;
-      setDl({ taskId: r.task_id, status: "downloading", progress: 0 });
-      toast("已开始下载", "ok");
+      /* 已被跳过：已完成 / 排队中 / 下载中，按现有任务状态处理 */
+      const m = await downloadsApi.find(curId, curEp).catch(() => null);
+      if (m) {
+        dlTaskRef.current = m.task_id;
+        setDl({ taskId: m.task_id, status: m.status, progress: m.total_segments ? m.done_segments / m.total_segments : 0 });
+      }
+      if (m?.status === "completed") {
+        toast("已下载，前往下载页", "info");
+        push({ kind: "downloads" });
+      } else {
+        toast("该集已在下载队列中", "info");
+      }
     } catch (e) {
       toast(`下载失败：${(e as Error)?.message || String(e)}`, "info");
     }
   };
-  const dlState: "idle" | "downloading" | "completed" | "failed" =
+  const dlState: "idle" | "queued" | "downloading" | "completed" | "failed" =
     !dl || dl.status === "cancelled" ? "idle" : dl.status;
 
   /* 切换条目/集数时重置播放与缩放状态 */
@@ -1263,6 +1313,9 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
           downloadProgress={dl?.progress ?? 0}
           onDownload={kind === "video" ? onDownload : undefined}
           onOpenDownloads={() => push({ kind: "downloads" })}
+          qualities={variants}
+          qualityLabel={selectedVariant?.label}
+          onQuality={onQuality}
           onLock={lockControls}
           onTheater={() => setTheater((v) => !v)}
           onFullscreen={toggleFull}

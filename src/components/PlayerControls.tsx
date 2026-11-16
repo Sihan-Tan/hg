@@ -30,11 +30,17 @@ type Props = {
   onFullscreen: () => void;
   onNext?: () => void;
   /** 当前集下载状态 */
-  downloadState?: "idle" | "downloading" | "completed" | "failed";
+  downloadState?: "idle" | "queued" | "downloading" | "completed" | "failed";
   /** 下载进度 0-1 */
   downloadProgress?: number;
   onDownload?: () => void;
   onOpenDownloads?: () => void;
+  /** 可选清晰度档位；不足 2 档时不渲染菜单 */
+  qualities?: { label: string; bandwidth: number }[];
+  /** 当前选中清晰度的显示文案 */
+  qualityLabel?: string;
+  /** 选择清晰度（传入档位带宽） */
+  onQuality?: (bandwidth: number) => void;
 };
 
 const clock = (s: number) => fmtTime(Math.max(0, s || 0)).padStart(5, "0");
@@ -43,23 +49,29 @@ export default function PlayerControls({
   paused, time, duration, buffered = 0, rate, muted, volume, theater = false, fullscreen = false,
   visible = true, seekEnabled = true, seekKey, nextDisabled = false, nextTitle = "下一个", onToggle, onSeek, onSeekInteraction, onRate, onMute, onVolume, onPip, onLock, onTheater, onFullscreen, onNext,
   downloadState = "idle", downloadProgress = 0, onDownload, onOpenDownloads,
+  qualities, qualityLabel, onQuality,
 }: Props) {
   const dlPct = Math.round(Math.min(1, Math.max(0, downloadProgress)) * 100);
   const dlLabel = downloadState === "completed" ? "已下载，查看下载"
+    : downloadState === "queued" ? "排队中，查看下载"
     : downloadState === "downloading" ? `下载中 ${dlPct}%`
       : downloadState === "failed" ? "下载失败，点击重试" : "下载本集";
   const [speedOpen, setSpeedOpen] = useState(false);
+  const [qualityOpen, setQualityOpen] = useState(false);
+  const showQuality = !!onQuality && (qualities?.length ?? 0) > 1;
   const boxRef = useRef<HTMLDivElement>(null);
   const seek = useSeekInput({ time, duration, enabled: seekEnabled, resetKey: seekKey, onInteraction: onSeekInteraction,
     onSeek: (target, input) => onSeek(target, `desktop_${input}`) });
   const pct = duration ? Math.min(100, (seek.time / duration) * 100) : 0;
 
   useEffect(() => {
-    if (!speedOpen) return;
-    const outside = (e: PointerEvent) => { if (!boxRef.current?.contains(e.target as Node)) setSpeedOpen(false); };
+    if (!speedOpen && !qualityOpen) return;
+    const outside = (e: PointerEvent) => {
+      if (!boxRef.current?.contains(e.target as Node)) { setSpeedOpen(false); setQualityOpen(false); }
+    };
     document.addEventListener("pointerdown", outside);
     return () => document.removeEventListener("pointerdown", outside);
-  }, [speedOpen]);
+  }, [speedOpen, qualityOpen]);
 
   return (
     <div ref={boxRef} className={`desktop-controls ${fullscreen ? "is-fullscreen" : ""} ${visible ? "" : "is-hidden"}`}
@@ -83,9 +95,28 @@ export default function PlayerControls({
         )}
         <span className="player-timecode"><span>{clock(seek.time)}</span><span className="player-time-separator">/</span>{clock(duration)}</span>
         <div className="player-control-spacer" />
+        {showQuality && (
+          <div className="player-speed-slot">
+            <button className="player-control player-speed" aria-label="清晰度" aria-expanded={qualityOpen}
+              data-tooltip="清晰度" onClick={() => { setQualityOpen((v) => !v); setSpeedOpen(false); }}>
+              {qualityLabel || "清晰度"}
+            </button>
+            {qualityOpen && (
+              <div className="player-speed-menu" role="menu">
+                <span className="player-menu-title">清晰度</span>
+                {qualities!.map((q) => (
+                  <button key={q.bandwidth} role="menuitemradio" aria-checked={qualityLabel === q.label}
+                    onClick={() => { onQuality!(q.bandwidth); setQualityOpen(false); }}>
+                    <span>{q.label}</span>{qualityLabel === q.label && <ICheck size={14} />}
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
         <div className="player-speed-slot">
           <button className={`player-control player-speed ${rate !== 1 ? "is-on" : ""}`} aria-label="倍速" aria-expanded={speedOpen}
-            data-tooltip="播放速度" onClick={() => setSpeedOpen((v) => !v)}>
+            data-tooltip="播放速度" onClick={() => { setSpeedOpen((v) => !v); setQualityOpen(false); }}>
             {Number.isInteger(rate) ? rate.toFixed(1) : rate}x
           </button>
           {speedOpen && (
@@ -110,10 +141,12 @@ export default function PlayerControls({
           </div>
         </div>
         {onDownload && (
-          <button className={`player-control ${downloadState === "completed" || downloadState === "downloading" ? "is-on" : ""}`}
-            aria-label={dlLabel} aria-busy={downloadState === "downloading"} data-tooltip={dlLabel}
-            onClick={downloadState === "completed" ? onOpenDownloads : downloadState === "downloading" ? onOpenDownloads : onDownload}>
-            {downloadState === "downloading"
+          <button className={`player-control ${downloadState === "completed" || downloadState === "downloading" || downloadState === "queued" ? "is-on" : ""}`}
+            aria-label={dlLabel} aria-busy={downloadState === "downloading" || downloadState === "queued"} data-tooltip={dlLabel}
+            onClick={downloadState === "completed" || downloadState === "downloading" || downloadState === "queued" ? onOpenDownloads : onDownload}>
+            {downloadState === "queued"
+              ? <IDownload size={20} strokeWidth={1.6} />
+              : downloadState === "downloading"
               ? <span className="tabular-nums text-[11px] font-bold">{dlPct}%</span>
               : downloadState === "completed" ? <ICheck size={18} /> : <IDownload size={20} strokeWidth={1.6} />}
           </button>
