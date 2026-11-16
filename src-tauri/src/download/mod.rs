@@ -270,6 +270,29 @@ pub(crate) fn emit_progress(app: &AppHandle, m: &DownloadManifest) {
     let _ = app.emit(PROGRESS_EVENT, ev);
 }
 
+/// 查询某视频某集可选的清晰度档位；纯 media 播放列表返回单条「原画」。
+///
+/// @param video_id 视频 ID
+/// @param ep 集数
+#[tauri::command]
+pub async fn download_qualities(
+    api: State<'_, crate::api::Api>,
+    video_id: i64,
+    ep: u32,
+) -> Result<Vec<VariantInfo>, String> {
+    let info = crate::api::fetch_play_info(&api, video_id, ep).await?;
+    let video_url = info
+        .get("video_url")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "未获取到视频播放地址".to_string())?
+        .to_string();
+    let (_, bytes) = crate::net::fetch_bytes(&video_url).await?;
+    let text = String::from_utf8_lossy(&bytes);
+    Ok(list_variants(&video_url, &text))
+}
+
 /// 列出全部下载任务（按更新时间降序）。
 #[tauri::command]
 pub fn download_list(state: State<'_, DownloadState>) -> Result<Vec<DownloadManifest>, String> {

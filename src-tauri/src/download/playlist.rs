@@ -1,6 +1,8 @@
 //! 把远端 HLS 改写成任务目录内的相对路径清单，并选出最高清 variant。
 
-use crate::media::{absolutize, map_uri_attributes, hls_attributes};
+use super::QualityInfo;
+use crate::media::{absolutize, hls_attributes, map_uri_attributes};
+use serde::Serialize;
 
 #[derive(Debug, Clone)]
 pub struct LocalPlan {
@@ -15,7 +17,7 @@ pub struct SegmentRef {
 }
 
 /// HLS master 中的一路清晰度档位。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct VariantInfo {
     pub label: String,
     pub bandwidth: u64,
@@ -134,12 +136,79 @@ pub fn pick_variant<'a>(
 }
 
 /// 若文本是 master，返回带宽最高的 media playlist 绝对 URL；否则 `None`。
+#[allow(dead_code)]
 pub fn select_media_playlist_url(base: &str, text: &str) -> Option<String> {
     let variants = list_variants(base, text);
     if variants.len() == 1 && variants[0].label == "原画" {
         return None;
     }
     pick_variant(&variants, None, None).map(|v| v.url.clone())
+}
+
+/// 文本是否为 HLS master（含 `#EXT-X-STREAM-INF`）。
+pub fn is_master_playlist(text: &str) -> bool {
+    text.trim_start_matches('\u{feff}')
+        .lines()
+        .any(|line| line.trim().starts_with("#EXT-X-STREAM-INF"))
+}
+
+/// 档位选择结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantChoice {
+    /// 需要二次拉取的子清单 URL；输入本身是 media playlist 时为 `None`。
+    pub media_url: Option<String>,
+    /// 需要写回 manifest 的实际清晰度（目标档位不可用而降级，或未指定目标时选定了档位）。
+    pub actual: Option<QualityInfo>,
+}
+
+impl From<&VariantInfo> for QualityInfo {
+    fn from(v: &VariantInfo) -> Self {
+        QualityInfo {
+            label: v.label.clone(),
+            bandwidth: v.bandwidth,
+            resolution: v.resolution.clone(),
+        }
+    }
+}
+
+/// 按目标清晰度从播放列表中选档。
+///
+/// - master：按 `quality` 带宽匹配，未命中降级为最高带宽；`actual` 在与目标不一致（含未指定目标）时给出。
+/// - media：`media_url` 为 `None`；若指定了目标清晰度则降级为「原画」并写回。
+///
+/// @param base 播放列表自身的绝对 URL
+/// @param text 播放列表文本
+/// @param quality manifest 中记录的目标清晰度
+pub fn choose_variant(base: &str, text: &str, quality: Option<&QualityInfo>) -> VariantChoice {
+    let variants = list_variants(base, text);
+    if !is_master_playlist(text) {
+        let actual = quality
+            .is_some()
+            .then(|| variants.first().map(QualityInfo::from))
+            .flatten();
+        return VariantChoice {
+            media_url: None,
+            actual,
+        };
+    }
+    let picked = pick_variant(
+        &variants,
+        quality.map(|q| q.bandwidth),
+        quality.and_then(|q| q.resolution.as_deref()),
+    );
+    match picked {
+        Some(v) => {
+            let actual = QualityInfo::from(v);
+            VariantChoice {
+                media_url: Some(v.url.clone()),
+                actual: (quality != Some(&actual)).then_some(actual),
+            }
+        }
+        None => VariantChoice {
+            media_url: None,
+            actual: None,
+        },
+    }
 }
 
 /// 将 media playlist 改为相对 key/分片文件名，并返回下载计划。
@@ -276,6 +345,56 @@ b.m3u8
         assert_eq!(hit.bandwidth, 800_000);
         let miss = pick_variant(&variants, Some(1), None).unwrap();
         assert_eq!(miss.bandwidth, 3_000_000);
+    }
+
+    const MASTER: &str = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080
+hi.m3u8
+";
+
+    fn q(label: &str, bandwidth: u64, resolution: Option<&str>) -> QualityInfo {
+        QualityInfo {
+            label: label.into(),
+            bandwidth,
+            resolution: resolution.map(str::to_string),
+        }
+    }
+
+    #[test]
+    fn choose_variant_hits_requested_quality_without_write_back() {
+        let want = q("360p", 800_000, Some("640x360"));
+        let c = choose_variant("https://cdn.example/m.m3u8", MASTER, Some(&want));
+        assert_eq!(c.media_url.as_deref(), Some("https://cdn.example/low.m3u8"));
+        assert!(c.actual.is_none());
+    }
+
+    #[test]
+    fn choose_variant_degrades_to_highest_and_reports_actual() {
+        let want = q("720p", 1_500_000, Some("1280x720"));
+        let c = choose_variant("https://cdn.example/m.m3u8", MASTER, Some(&want));
+        assert_eq!(c.media_url.as_deref(), Some("https://cdn.example/hi.m3u8"));
+        assert_eq!(c.actual, Some(q("1080p", 3_000_000, Some("1920x1080"))));
+    }
+
+    #[test]
+    fn choose_variant_without_target_picks_highest() {
+        let c = choose_variant("https://cdn.example/m.m3u8", MASTER, None);
+        assert_eq!(c.media_url.as_deref(), Some("https://cdn.example/hi.m3u8"));
+        assert_eq!(c.actual.map(|a| a.label), Some("1080p".to_string()));
+    }
+
+    #[test]
+    fn choose_variant_media_playlist_has_no_sub_url() {
+        let text = "#EXTM3U\n#EXTINF:1,\nx.ts\n";
+        let none = choose_variant("https://cdn.example/a.m3u8", text, None);
+        assert_eq!(none, VariantChoice { media_url: None, actual: None });
+        let want = q("720p", 1_500_000, None);
+        let degraded = choose_variant("https://cdn.example/a.m3u8", text, Some(&want));
+        assert!(degraded.media_url.is_none());
+        assert_eq!(degraded.actual.map(|a| a.label), Some("原画".to_string()));
     }
 
     #[test]

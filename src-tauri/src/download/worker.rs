@@ -4,7 +4,7 @@
 //! 取消通过 `watch::Receiver` 驱动：`select!` 丢弃下载 future 即中止所有在途请求。
 
 use super::{
-    emit_progress, now_ms, read_manifest, rewrite_for_local, select_media_playlist_url, task_dir,
+    choose_variant, emit_progress, now_ms, read_manifest, rewrite_for_local, task_dir,
     write_manifest, DownloadManifest, DownloadState, DownloadStatus,
 };
 use crate::api::{fetch_play_info, Api};
@@ -161,7 +161,16 @@ async fn download(
         .await?
         .map_err(fail)?;
     let master_text = String::from_utf8_lossy(&master).into_owned();
-    let (base, text) = match select_media_playlist_url(&video_url, &master_text) {
+    let choice = choose_variant(&video_url, &master_text, m.quality.as_ref());
+    if let Some(actual) = choice.actual {
+        // 目标档位不可用（降级）或未指定目标：写回实际清晰度，后续落盘随进度一并保存。
+        m.quality = Some(actual);
+        m.updated_at = now_ms();
+        if !save_manifest(root, dir, m) {
+            return Err(Stop::Cancelled);
+        }
+    }
+    let (base, text) = match choice.media_url {
         Some(media_url) => {
             let (_, bytes) = with_cancel(cancel, fetch_bytes(&media_url))
                 .await?

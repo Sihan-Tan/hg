@@ -199,6 +199,7 @@ pub fn run() {
             download::download_cancel,
             download::download_delete,
             download::download_find,
+            download::download_qualities,
             download::export::download_export_mp4,
         ])
         .run(tauri::generate_context!())
