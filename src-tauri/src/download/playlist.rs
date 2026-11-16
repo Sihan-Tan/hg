@@ -14,6 +14,15 @@ pub struct SegmentRef {
     pub file_name: String, // seg_0000.ts
 }
 
+/// HLS master 中的一路清晰度档位。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VariantInfo {
+    pub label: String,
+    pub bandwidth: u64,
+    pub resolution: Option<String>,
+    pub url: String,
+}
+
 fn parse_bandwidth(line: &str) -> Option<u64> {
     let (_, attributes) = hls_attributes(line)?;
     for attribute in attributes {
@@ -26,8 +35,37 @@ fn parse_bandwidth(line: &str) -> Option<u64> {
     None
 }
 
-/// 若文本是 master，返回带宽最高的 media playlist 绝对 URL；否则 `None`。
-pub fn select_media_playlist_url(base: &str, text: &str) -> Option<String> {
+fn parse_resolution(line: &str) -> Option<String> {
+    let (_, attributes) = hls_attributes(line)?;
+    for attribute in attributes {
+        if let Some((key, value)) = attribute.split_once('=') {
+            if key.trim() == "RESOLUTION" {
+                return Some(value.trim().to_string());
+            }
+        }
+    }
+    None
+}
+
+/// 从 `1920x1080` 等形式生成展示标签（如 `1080p`）。
+fn label_from_resolution(resolution: &str) -> String {
+    if let Some((_w, h)) = resolution.split_once('x') {
+        if let Ok(height) = h.trim().parse::<u32>() {
+            return format!("{height}p");
+        }
+    }
+    "高清".to_string()
+}
+
+fn variant_label(bandwidth: u64, resolution: Option<&str>) -> String {
+    match resolution {
+        Some(r) => label_from_resolution(r),
+        None => format!("{}k", bandwidth / 1000),
+    }
+}
+
+/// 解析 master 或 media 播放列表中的全部 variant；纯 media 时返回单条「原画」。
+pub fn list_variants(base: &str, text: &str) -> Vec<VariantInfo> {
     let lines: Vec<&str> = text
         .trim_start_matches('\u{feff}')
         .lines()
@@ -37,30 +75,71 @@ pub fn select_media_playlist_url(base: &str, text: &str) -> Option<String> {
         .iter()
         .any(|line| line.starts_with("#EXT-X-STREAM-INF"));
     if !has_stream_inf {
-        return None;
+        return vec![VariantInfo {
+            label: "原画".to_string(),
+            bandwidth: 0,
+            resolution: None,
+            url: base.to_string(),
+        }];
     }
 
-    let mut best_bw = 0u64;
-    let mut best_uri: Option<String> = None;
+    let mut variants = Vec::new();
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
         if line.starts_with("#EXT-X-STREAM-INF") {
             let bw = parse_bandwidth(line).unwrap_or(0);
+            let resolution = parse_resolution(line);
             i += 1;
             if i < lines.len() {
                 let uri_line = lines[i];
                 if !uri_line.is_empty() && !uri_line.starts_with('#') {
-                    if bw >= best_bw {
-                        best_bw = bw;
-                        best_uri = Some(absolutize(base, uri_line));
-                    }
+                    let label = variant_label(bw, resolution.as_deref());
+                    variants.push(VariantInfo {
+                        label,
+                        bandwidth: bw,
+                        resolution,
+                        url: absolutize(base, uri_line),
+                    });
                 }
             }
         }
         i += 1;
     }
-    best_uri
+    variants
+}
+
+/// 按带宽或分辨率选择档位；带宽未命中时降级为最高带宽。
+pub fn pick_variant<'a>(
+    variants: &'a [VariantInfo],
+    bandwidth: Option<u64>,
+    resolution: Option<&str>,
+) -> Option<&'a VariantInfo> {
+    if variants.is_empty() {
+        return None;
+    }
+    if let Some(bw) = bandwidth {
+        if let Some(v) = variants.iter().find(|v| v.bandwidth == bw) {
+            return Some(v);
+        }
+        return variants.iter().max_by_key(|v| v.bandwidth);
+    }
+    if let Some(res) = resolution {
+        if let Some(v) = variants.iter().find(|v| v.resolution.as_deref() == Some(res)) {
+            return Some(v);
+        }
+        return variants.iter().max_by_key(|v| v.bandwidth);
+    }
+    variants.iter().max_by_key(|v| v.bandwidth)
+}
+
+/// 若文本是 master，返回带宽最高的 media playlist 绝对 URL；否则 `None`。
+pub fn select_media_playlist_url(base: &str, text: &str) -> Option<String> {
+    let variants = list_variants(base, text);
+    if variants.len() == 1 && variants[0].label == "原画" {
+        return None;
+    }
+    pick_variant(&variants, None, None).map(|v| v.url.clone())
 }
 
 /// 将 media playlist 改为相对 key/分片文件名，并返回下载计划。
@@ -162,5 +241,48 @@ hi.m3u8
     fn media_playlist_without_stream_inf_returns_none_for_select() {
         let text = "#EXTM3U\n#EXTINF:1,\na.ts\n";
         assert!(select_media_playlist_url("https://cdn.example/a.m3u8", text).is_none());
+    }
+
+    #[test]
+    fn list_variants_parses_master_and_labels_height() {
+        let base = "https://cdn.example/master.m3u8";
+        let text = "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+low.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080
+hi.m3u8
+";
+        let v = list_variants(base, text);
+        assert_eq!(v.len(), 2);
+        assert_eq!(v[1].label, "1080p");
+        assert_eq!(v[1].bandwidth, 3_000_000);
+        assert_eq!(v[1].url, "https://cdn.example/hi.m3u8");
+    }
+
+    #[test]
+    fn pick_variant_by_bandwidth_falls_back_to_highest() {
+        let variants = list_variants(
+            "https://cdn.example/m.m3u8",
+            "\
+#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360
+a.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=3000000,RESOLUTION=1920x1080
+b.m3u8
+",
+        );
+        let hit = pick_variant(&variants, Some(800_000), None).unwrap();
+        assert_eq!(hit.bandwidth, 800_000);
+        let miss = pick_variant(&variants, Some(1), None).unwrap();
+        assert_eq!(miss.bandwidth, 3_000_000);
+    }
+
+    #[test]
+    fn list_variants_media_playlist_is_single_original() {
+        let v = list_variants("https://cdn.example/a.m3u8", "#EXTM3U\n#EXTINF:1,\nx.ts\n");
+        assert_eq!(v.len(), 1);
+        assert_eq!(v[0].label, "原画");
+        assert_eq!(v[0].url, "https://cdn.example/a.m3u8");
     }
 }
