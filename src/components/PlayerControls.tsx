@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { fmtTime } from "../api";
 import { useSeekInput } from "../useSeekInput";
-import { ICheck, ICompress, IExpand, ILockF, INext, IPauseF, IPip, IPlayF, ITheater, IVol, IVolMute } from "../icons";
+import { ICheck, ICompress, IDownload, IExpand, ILockF, INext, IPauseF, IPip, IPlayF, ITheater, IVol, IVolMute } from "../icons";
 
 type Props = {
   paused: boolean;
@@ -29,6 +29,12 @@ type Props = {
   onTheater?: () => void;
   onFullscreen: () => void;
   onNext?: () => void;
+  /** 当前集下载状态 */
+  downloadState?: "idle" | "downloading" | "completed" | "failed";
+  /** 下载进度 0-1 */
+  downloadProgress?: number;
+  onDownload?: () => void;
+  onOpenDownloads?: () => void;
 };
 
 const clock = (s: number) => fmtTime(Math.max(0, s || 0)).padStart(5, "0");
@@ -36,7 +42,12 @@ const clock = (s: number) => fmtTime(Math.max(0, s || 0)).padStart(5, "0");
 export default function PlayerControls({
   paused, time, duration, buffered = 0, rate, muted, volume, theater = false, fullscreen = false,
   visible = true, seekEnabled = true, seekKey, nextDisabled = false, nextTitle = "下一个", onToggle, onSeek, onSeekInteraction, onRate, onMute, onVolume, onPip, onLock, onTheater, onFullscreen, onNext,
+  downloadState = "idle", downloadProgress = 0, onDownload, onOpenDownloads,
 }: Props) {
+  const dlPct = Math.round(Math.min(1, Math.max(0, downloadProgress)) * 100);
+  const dlLabel = downloadState === "completed" ? "已下载，查看下载"
+    : downloadState === "downloading" ? `下载中 ${dlPct}%`
+      : downloadState === "failed" ? "下载失败，点击重试" : "下载本集";
   const [speedOpen, setSpeedOpen] = useState(false);
   const boxRef = useRef<HTMLDivElement>(null);
   const seek = useSeekInput({ time, duration, enabled: seekEnabled, resetKey: seekKey, onInteraction: onSeekInteraction,
@@ -98,6 +109,15 @@ export default function PlayerControls({
               onChange={(e) => onVolume(Number(e.target.value))} />
           </div>
         </div>
+        {onDownload && (
+          <button className={`player-control ${downloadState === "completed" || downloadState === "downloading" ? "is-on" : ""}`}
+            aria-label={dlLabel} aria-busy={downloadState === "downloading"} data-tooltip={dlLabel}
+            onClick={downloadState === "completed" ? onOpenDownloads : downloadState === "downloading" ? onOpenDownloads : onDownload}>
+            {downloadState === "downloading"
+              ? <span className="tabular-nums text-[11px] font-bold">{dlPct}%</span>
+              : downloadState === "completed" ? <ICheck size={18} /> : <IDownload size={20} strokeWidth={1.6} />}
+          </button>
+        )}
         <button className="player-control" aria-label="画中画" data-tooltip="画中画" onClick={onPip}><IPip size={20} strokeWidth={1.6} /></button>
         <button className="player-control" aria-label="锁定播放控制" aria-pressed={false} data-tooltip="锁定播放控制" onClick={onLock}><ILockF size={18} /></button>
         {!fullscreen && onTheater && (

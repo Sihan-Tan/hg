@@ -9,6 +9,7 @@ import PlayerControls from "./PlayerControls";
 import PlaybackLock from "./PlaybackLock";
 import { ArticlePanel, CommentsPanel, EpisodesPanel } from "./Panels";
 import { setBackHandler } from "../back";
+import { downloadsApi, localDownloadSrc, subscribeDownloadProgress, type DownloadStatus } from "../downloads";
 import {
   IBack, IBoltF, IChevR, IChevronDown, IChevronUp, IClose, ICommentF, ICompress, IExpand, IFileText, IHeart, IHeartF,
   ILink, IList, ILockF, IPauseF, IPlayF, ISearch, IStar, IStarF, IVol, IVolMute,
@@ -31,7 +32,7 @@ type Props = {
 
 export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind = "video", active, bottomInset, onBack, onNearEnd, startEp, startTime }: Props) {
   const store = useStore();
-  const { isLiked, isFav, toggleLikeLocal, toggleFavLocal, toggleFollowLocal, muted, setMuted, volume, setVolume, toast, addHistory, user, setLoginOpen } = store;
+  const { isLiked, isFav, toggleLikeLocal, toggleFavLocal, toggleFollowLocal, muted, setMuted, volume, setVolume, toast, addHistory, user, setLoginOpen, push } = store;
   const isDesktop = !isMobile;
 
   const boxRef = useRef<HTMLDivElement>(null);
@@ -365,17 +366,71 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     if (!curId) return;
     if (playUrls[playKey]) return;
     let alive = true;
-    api.play(curId, curEp)
-      .then((info) => {
+    (async () => {
+      /* 已下载完成：优先走本地离线播放，不再请求网络播放地址 */
+      if (kind === "video") {
+        const local = await downloadsApi.find(curId, curEp).catch(() => null);
         if (!alive) return;
-        if (!info?.video_url) throw new Error("暂无播放地址");
-        setPlayUrls((m) => ({ ...m, [playKey]: info.video_url }));
-        addHistory(curId, curEp);
-      })
-      .catch((e) => { if (alive) setErr((e as Error).message || "取播放地址失败"); });
+        if (local?.status === "completed") {
+          setPlayUrls((m) => ({ ...m, [playKey]: localDownloadSrc(local.task_id) }));
+          addHistory(curId, curEp);
+          return;
+        }
+      }
+      const info = await api.play(curId, curEp);
+      if (!alive) return;
+      if (!info?.video_url) throw new Error("暂无播放地址");
+      setPlayUrls((m) => ({ ...m, [playKey]: info.video_url }));
+      addHistory(curId, curEp);
+    })().catch((e) => { if (alive) setErr((e as Error).message || "取播放地址失败"); });
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [curId, curEp, playTry]);
+
+  /* 桌面下载按钮：跟踪当前 curId/curEp 的下载状态与进度 */
+  const [dl, setDl] = useState<{ taskId: string; status: DownloadStatus; progress: number } | null>(null);
+  const dlTaskRef = useRef("");
+  useEffect(() => {
+    dlTaskRef.current = "";
+    setDl(null);
+    if (!isDesktop || kind !== "video" || !curId) return undefined;
+    let alive = true;
+    let unlisten: (() => void) | null = null;
+    downloadsApi.find(curId, curEp)
+      .then((m) => {
+        if (!alive || !m) return;
+        dlTaskRef.current = m.task_id;
+        setDl({ taskId: m.task_id, status: m.status, progress: m.total_segments ? m.done_segments / m.total_segments : 0 });
+      })
+      .catch(() => {});
+    subscribeDownloadProgress((ev) => {
+      if (!alive || ev.task_id !== dlTaskRef.current) return;
+      setDl({ taskId: ev.task_id, status: ev.status, progress: ev.total_segments ? ev.done_segments / ev.total_segments : 0 });
+    })
+      .then((fn) => { if (alive) unlisten = fn; else fn(); })
+      .catch(() => {});
+    return () => { alive = false; unlisten?.(); };
+  }, [isDesktop, kind, curId, curEp]);
+
+  /** 点击下载：已下载完成则提示并跳转下载页 */
+  const onDownload = async () => {
+    if (!curId) return;
+    try {
+      const r = await downloadsApi.start(curId, curEp, meta.title, meta.cover || null);
+      if (r.already_completed) {
+        toast("已下载，前往下载页", "info");
+        push({ kind: "downloads" });
+        return;
+      }
+      dlTaskRef.current = r.task_id;
+      setDl({ taskId: r.task_id, status: "downloading", progress: 0 });
+      toast("已开始下载", "ok");
+    } catch (e) {
+      toast(`下载失败：${(e as Error)?.message || String(e)}`, "info");
+    }
+  };
+  const dlState: "idle" | "downloading" | "completed" | "failed" =
+    !dl || dl.status === "cancelled" ? "idle" : dl.status;
 
   /* 切换条目/集数时重置播放与缩放状态 */
   useEffect(() => {
@@ -1204,6 +1259,10 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
           onMute={() => setMuted((m) => !m)}
           onVolume={(v) => setVolume(v)}
           onPip={togglePip}
+          downloadState={dlState}
+          downloadProgress={dl?.progress ?? 0}
+          onDownload={kind === "video" ? onDownload : undefined}
+          onOpenDownloads={() => push({ kind: "downloads" })}
           onLock={lockControls}
           onTheater={() => setTheater((v) => !v)}
           onFullscreen={toggleFull}
