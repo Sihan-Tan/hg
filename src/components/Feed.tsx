@@ -427,6 +427,51 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
     setPlayUrls((m) => ({ ...m, [playKey]: playlist(v.url) }));
   };
 
+  /* 选集面板：已下载完成的集数（面板打开时拉取，下载完成事件到达时刷新） */
+  const [completedEps, setCompletedEps] = useState<number[]>([]);
+  const episodesPanelOpen = panel === "episodes";
+  useEffect(() => {
+    if (!isDesktop || kind !== "video" || !curId || !episodesPanelOpen) return undefined;
+    let alive = true;
+    let unlisten: (() => void) | null = null;
+    const refresh = () => {
+      downloadsApi.list()
+        .then((all) => {
+          if (alive) setCompletedEps(all.filter((m) => m.video_id === curId && m.status === "completed").map((m) => m.ep));
+        })
+        .catch(() => {});
+    };
+    refresh();
+    subscribeDownloadProgress((ev) => { if (ev.status === "completed") refresh(); })
+      .then((fn) => { if (alive) unlisten = fn; else fn(); })
+      .catch(() => {});
+    return () => { alive = false; unlisten?.(); };
+  }, [isDesktop, kind, curId, episodesPanelOpen]);
+
+  /** 选集多选下载：批量入队并提示入队/跳过数量 */
+  const onDownloadSelected = async (eps: number[], quality: QualityInfo | null) => {
+    if (!curId || !eps.length) return;
+    try {
+      const r = await downloadsApi.enqueue(curId, eps, meta.title, meta.cover || null, quality);
+      const n = r.enqueued.length;
+      toast(
+        n > 0
+          ? `已加入 ${n} 集到下载队列${r.skipped ? `，跳过 ${r.skipped} 集（已下载或已在队列）` : ""}`
+          : `所选 ${r.skipped} 集已下载或已在队列中`,
+        n > 0 ? "ok" : "info",
+      );
+      if (eps.includes(curEp)) {
+        const m = await downloadsApi.find(curId, curEp).catch(() => null);
+        if (m) {
+          dlTaskRef.current = m.task_id;
+          setDl({ taskId: m.task_id, status: m.status, progress: m.total_segments ? m.done_segments / m.total_segments : 0 });
+        }
+      }
+    } catch (e) {
+      toast(`下载失败：${(e as Error)?.message || String(e)}`, "info");
+    }
+  };
+
   /* 桌面下载按钮：跟踪当前 curId/curEp 的下载状态与进度 */
   const [dl, setDl] = useState<{ taskId: string; status: DownloadStatus; progress: number } | null>(null);
   const dlTaskRef = useRef("");
@@ -1332,7 +1377,9 @@ export default function Feed({ videoIds, startIndex = 0, title = "", mode, kind 
         <div className={`desktop-dock-panel ${panel ? "is-open" : ""}`}>
           <div className="desktop-dock-inner">
             {panel === "episodes" ? (
-              <EpisodesPanel videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)} />
+              <EpisodesPanel videoId={curId} episodes={episodes} current={curEp} onPick={pickEp} onClose={() => setPanel(null)}
+                downloadable={kind === "video"} qualities={variants} completedEps={completedEps}
+                onDownloadSelected={onDownloadSelected} />
             ) : panel === "comments" ? (
               <CommentsPanel videoId={curId} ep={curEp} total={meta.comment} kind={kind} onClose={() => setPanel(null)} />
             ) : null}
