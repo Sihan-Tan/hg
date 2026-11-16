@@ -7,10 +7,19 @@ const MANIFEST_FILE: &str = "manifest.json";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum DownloadStatus {
+    Queued,
     Downloading,
     Completed,
     Failed,
     Cancelled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct QualityInfo {
+    pub label: String,
+    pub bandwidth: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolution: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -27,6 +36,8 @@ pub struct DownloadManifest {
     pub bytes_downloaded: u64,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quality: Option<QualityInfo>,
 }
 
 /// 任务 ID 仅允许 `[A-Za-z0-9_-]`，长度 1–80。
@@ -164,6 +175,7 @@ mod tests {
             bytes_downloaded: 100,
             created_at: 1,
             updated_at: 2,
+            quality: None,
         };
         write_manifest(&dir, &m).unwrap();
         m.done_segments = 4;
@@ -172,5 +184,40 @@ mod tests {
         assert_eq!(list_manifests(&dir).unwrap().len(), 1);
         assert_eq!(loaded.done_segments, 4);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn manifest_deserializes_without_quality_as_none() {
+        let raw = r#"{"task_id":"t1","video_id":1,"ep":1,"title":"x","cover":null,"status":"completed","error":null,"total_segments":0,"done_segments":0,"bytes_downloaded":0,"created_at":1,"updated_at":1}"#;
+        let m: DownloadManifest = serde_json::from_str(raw).unwrap();
+        assert!(m.quality.is_none());
+        assert_eq!(m.status, DownloadStatus::Completed);
+    }
+
+    #[test]
+    fn queued_status_roundtrips() {
+        let m = DownloadManifest {
+            task_id: "q1".into(),
+            video_id: 1,
+            ep: 1,
+            title: "x".into(),
+            cover: None,
+            status: DownloadStatus::Queued,
+            error: None,
+            total_segments: 0,
+            done_segments: 0,
+            bytes_downloaded: 0,
+            created_at: 1,
+            updated_at: 1,
+            quality: Some(QualityInfo {
+                label: "1080p".into(),
+                bandwidth: 3_000_000,
+                resolution: Some("1920x1080".into()),
+            }),
+        };
+        let t = serde_json::to_string(&m).unwrap();
+        let back: DownloadManifest = serde_json::from_str(&t).unwrap();
+        assert_eq!(back.status, DownloadStatus::Queued);
+        assert_eq!(back.quality, m.quality);
     }
 }

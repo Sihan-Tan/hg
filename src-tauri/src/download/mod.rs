@@ -241,6 +241,7 @@ pub async fn download_start(
             bytes_downloaded: 0,
             created_at: now,
             updated_at: now,
+            quality: None,
         };
         write_manifest(&root, &manifest)?;
         let rx = match state.acquire(&task_id) {
@@ -328,6 +329,7 @@ mod tests {
             bytes_downloaded: 0,
             created_at: 0,
             updated_at: 0,
+            quality: None,
         }
     }
 
