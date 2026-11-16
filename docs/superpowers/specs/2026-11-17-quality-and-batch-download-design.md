@@ -100,16 +100,16 @@ EpisodesPanel 多选 → download_enqueue(episodes[], quality)
 
 ### 入队
 
-5. 命令大致为 `download_enqueue({ video_id, episodes: u32[], quality, title/cover 元数据 })`（命名以实现为准；前端用 camelCase）。
+5. 新增命令 `download_enqueue`：参数含 `videoId`、`episodes: number[]`、`quality`（label/bandwidth/resolution）、以及展示用 `title`/`cover`（前端 camelCase）。
 6. 对每一集：
-   - 已存在同 `video_id`+`ep` 且 `completed`（建议：同清晰度或任意已完成——**实现定为：同 video_id+ep 且 completed 即跳过**，避免重复占盘）→ 跳过；
+   - 已存在同 `video_id`+`ep` 且 `completed` → 跳过（不因清晰度不同重复占盘）；
    - 已 `queued`/`downloading` 同集 → 跳过；
-   - 否则创建任务：`status=queued`，写入 `quality`（label + bandwidth，可选 resolution）。
+   - 否则创建任务：`status=queued`，写入 `quality`（label + bandwidth；有则含 resolution）。
 7. 调用 `pump`：若无 active，启动队首。
 
 ### Worker
 
-8. 取流后按 `manifest.quality.bandwidth`（及 resolution）匹配 variant；匹配失败 → 降级最高档，并在 manifest 记录实际档 / 可选 warning。
+8. 取流后按 `manifest.quality.bandwidth`（及 resolution）匹配 variant；匹配失败 → 降级最高档，并在 manifest 写入实际使用的 quality。
 9. 其余落盘、进度、取消、导出行为与一期一致。
 
 ## Manifest 扩展
