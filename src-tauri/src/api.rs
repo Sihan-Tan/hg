@@ -498,6 +498,15 @@ fn has_play_url(info: &Value) -> bool {
 
 #[tauri::command]
 pub async fn api_play(state: State<'_, Api>, id: i64, ep: u32) -> Result<Value, String> {
+    fetch_play_info(&state, id, ep).await
+}
+
+/// 取得某集播放信息（新接口优先，失败或无地址时回退旧接口）；`api_play` 与下载 worker 共用。
+///
+/// @param state Api 实例
+/// @param id 视频 ID
+/// @param ep 集数
+pub async fn fetch_play_info(state: &Api, id: i64, ep: u32) -> Result<Value, String> {
     // 优先走新接口；失败或没有可用地址时再退回旧接口，两者都不行就返回新接口的结果/错误。
     let primary = state
         .post(&format!("/api/videos/{id}/episodes/{ep}/playback"), Some(json!({})))

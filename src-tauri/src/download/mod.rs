@@ -3,7 +3,7 @@
 mod playlist;
 mod store;
 mod worker;
-#[allow(unused_imports)] // Task 4 worker 将使用
+#[allow(unused_imports)]
 pub use playlist::*;
 pub use store::*;
 
@@ -17,6 +17,7 @@ use tokio::sync::watch;
 /// 前端订阅的进度事件名。
 pub const PROGRESS_EVENT: &str = "download://progress";
 const BUSY_MSG: &str = "已有下载任务进行中，请等待完成或先取消";
+const STALE_MSG: &str = "存在未完成的下载任务（可能因异常退出），请先在下载列表中取消后再开始新下载";
 
 /// 下载全局状态：下载根目录、当前活动任务、取消信号。
 #[derive(Default)]
@@ -99,6 +100,33 @@ impl DownloadState {
     #[cfg(test)]
     pub fn set_active_for_test(&self, id: Option<String>) {
         *self.active.lock().unwrap() = id;
+    }
+}
+
+/// 崩溃恢复判定：磁盘上存在 `Downloading` 记录但内存中无活动任务时调用。
+///
+/// - 无残留任务：`Ok(None)`，正常新建任务；
+/// - 残留任务中有同一视频同一集：`Ok(Some(manifest))`，复用其 task_id 续传；
+/// - 否则（仅存在其它视频/集的残留任务）：拒绝开始。
+///
+/// @param list 磁盘上全部 manifest
+/// @param video_id 视频 ID
+/// @param ep 集数
+fn pick_resumable(
+    list: &[DownloadManifest],
+    video_id: i64,
+    ep: u32,
+) -> Result<Option<DownloadManifest>, String> {
+    let mut stale = list
+        .iter()
+        .filter(|m| m.status == DownloadStatus::Downloading)
+        .peekable();
+    if stale.peek().is_none() {
+        return Ok(None);
+    }
+    match stale.find(|m| m.video_id == video_id && m.ep == ep) {
+        Some(m) => Ok(Some(m.clone())),
+        None => Err(STALE_MSG.into()),
     }
 }
 
@@ -187,30 +215,42 @@ pub async fn download_start(
     }
     state.ensure_can_start(video_id, ep)?;
 
-    let task_id = make_task_id(video_id, ep);
-    let now = now_ms();
-    let manifest = DownloadManifest {
-        task_id: task_id.clone(),
-        video_id,
-        ep,
-        title,
-        cover,
-        status: DownloadStatus::Downloading,
-        error: None,
-        total_segments: 0,
-        done_segments: 0,
-        bytes_downloaded: 0,
-        created_at: now,
-        updated_at: now,
+    // 内存无活动任务却有磁盘 Downloading 记录（崩溃恢复）：同集复用 task_id 续传，其它拒绝。
+    let list = list_manifests(&root)?;
+    let (manifest, cancel_rx) = if let Some(mut resumed) = pick_resumable(&list, video_id, ep)? {
+        let rx = state.acquire(&resumed.task_id)?;
+        resumed.error = None;
+        resumed.updated_at = now_ms();
+        let _ = write_manifest(&root, &resumed);
+        (resumed, rx)
+    } else {
+        let task_id = make_task_id(video_id, ep);
+        let now = now_ms();
+        let manifest = DownloadManifest {
+            task_id: task_id.clone(),
+            video_id,
+            ep,
+            title,
+            cover,
+            status: DownloadStatus::Downloading,
+            error: None,
+            total_segments: 0,
+            done_segments: 0,
+            bytes_downloaded: 0,
+            created_at: now,
+            updated_at: now,
+        };
+        write_manifest(&root, &manifest)?;
+        let rx = match state.acquire(&task_id) {
+            Ok(rx) => rx,
+            Err(e) => {
+                let _ = std::fs::remove_dir_all(task_dir(&root, &task_id)?);
+                return Err(e);
+            }
+        };
+        (manifest, rx)
     };
-    write_manifest(&root, &manifest)?;
-    let cancel_rx = match state.acquire(&task_id) {
-        Ok(rx) => rx,
-        Err(e) => {
-            let _ = std::fs::remove_dir_all(task_dir(&root, &task_id)?);
-            return Err(e);
-        }
-    };
+    let task_id = manifest.task_id.clone();
     emit_progress(&app, &manifest);
     tauri::async_runtime::spawn(worker::run(app, task_id.clone(), cancel_rx));
     Ok(StartResult {
@@ -270,6 +310,34 @@ mod tests {
         let err = state.ensure_can_start(1, 1).expect_err("must reject");
         assert!(err.contains("等待") || err.contains("下载"));
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn mf(id: &str, video_id: i64, ep: u32, status: DownloadStatus) -> DownloadManifest {
+        DownloadManifest {
+            task_id: id.into(),
+            video_id,
+            ep,
+            title: "t".into(),
+            cover: None,
+            status,
+            error: None,
+            total_segments: 0,
+            done_segments: 0,
+            bytes_downloaded: 0,
+            created_at: 0,
+            updated_at: 0,
+        }
+    }
+
+    #[test]
+    fn pick_resumable_reuses_same_episode_and_refuses_others() {
+        use DownloadStatus::*;
+        assert!(pick_resumable(&[mf("a", 1, 1, Failed)], 1, 1).unwrap().is_none());
+        let same = pick_resumable(&[mf("a", 1, 1, Downloading)], 1, 1).unwrap();
+        assert_eq!(same.unwrap().task_id, "a");
+        assert!(pick_resumable(&[mf("a", 2, 1, Downloading)], 1, 1).is_err());
+        let mixed = [mf("b", 2, 1, Downloading), mf("a", 1, 1, Downloading)];
+        assert_eq!(pick_resumable(&mixed, 1, 1).unwrap().unwrap().task_id, "a");
     }
 
     #[test]
