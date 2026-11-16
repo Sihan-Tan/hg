@@ -9,6 +9,7 @@ use super::{
 };
 use crate::api::{fetch_play_info, Api};
 use crate::net::fetch_bytes;
+use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
@@ -17,6 +18,10 @@ use tokio::task::JoinSet;
 
 /// 分片并发数。
 const SEGMENT_CONCURRENCY: usize = 3;
+/// 视为完整分片的最小字节数（一个 MPEG-TS 包长度），避免把残缺/占位小文件误判为已完成。
+const MIN_SEGMENT_BYTES: u64 = 188;
+/// AES-128 密钥文件的固定长度。
+const KEY_BYTES: u64 = 16;
 /// 单个分片的应用层最大尝试次数（`fetch_bytes` 自身另有网络层重试）。
 const SEGMENT_ATTEMPTS: u32 = 3;
 
@@ -29,19 +34,22 @@ enum Stop {
     Failed(String),
 }
 
+// 已知 MVP 限制：Failed/Cancelled 的旧任务目录不会被复用（见 make_task_id / download_start）。
+
 /// 返回文件长度（文件不存在或不是普通文件时为 `None`）。
 fn existing_len(dir: &Path, name: &str) -> Option<u64> {
     let meta = std::fs::metadata(dir.join(name)).ok()?;
     meta.is_file().then(|| meta.len())
 }
 
-/// 分片文件是否已存在且长度不小于 `min_bytes`（断点续传时跳过）。
+/// 分片文件是否已存在且长度不小于 `max(min_bytes, MIN_SEGMENT_BYTES)`（断点续传时跳过）。
 ///
 /// @param dir 任务目录
 /// @param name 分片文件名，如 `seg_0000.ts`
-/// @param min_bytes 视为完整的最小字节数
+/// @param min_bytes 调用方期望的最小字节数（实际下限不低于 `MIN_SEGMENT_BYTES`）
 fn segment_already_ok(dir: &Path, name: &str, min_bytes: u64) -> bool {
-    existing_len(dir, name).is_some_and(|len| len >= min_bytes)
+    let floor = min_bytes.max(MIN_SEGMENT_BYTES);
+    existing_len(dir, name).is_some_and(|len| len >= floor)
 }
 
 /// 原子写文件：先写 `.part` 临时文件再重命名，避免残缺文件被误判为已完成。
@@ -54,8 +62,13 @@ fn write_atomic(dir: &Path, name: &str, data: &[u8]) -> Result<(), String> {
         return Err("任务目录已不存在".into());
     }
     let tmp = dir.join(format!("{name}.part"));
+    let dest = dir.join(name);
     std::fs::write(&tmp, data).map_err(|e| e.to_string())?;
-    std::fs::rename(&tmp, dir.join(name)).map_err(|e| e.to_string())
+    // Windows 下 rename 不会覆盖已存在的目标文件，先删除（已不存在则忽略）。
+    if dest.exists() {
+        let _ = std::fs::remove_file(&dest);
+    }
+    std::fs::rename(&tmp, &dest).map_err(|e| e.to_string())
 }
 
 /// 阻塞直到收到取消信号；发送端被释放（任务被删除/释放）也视为取消。
@@ -67,6 +80,21 @@ async fn wait_cancel(rx: &mut watch::Receiver<bool>) {
         if rx.changed().await.is_err() {
             return;
         }
+    }
+}
+
+/// 以取消优先的方式等待 `fut`：收到取消信号时丢弃 `fut`（中止在途请求）并返回 `Stop::Cancelled`。
+///
+/// @param rx 取消信号接收端
+/// @param fut 需要被取消保护的异步操作
+async fn with_cancel<T>(
+    rx: &mut watch::Receiver<bool>,
+    fut: impl Future<Output = T>,
+) -> Result<T, Stop> {
+    tokio::select! {
+        biased;
+        _ = wait_cancel(rx) => Err(Stop::Cancelled),
+        r = fut => Ok(r),
     }
 }
 
@@ -105,17 +133,21 @@ async fn fetch_segment(url: String, dir: PathBuf, name: String) -> Result<u64, S
 /// @param root 下载根目录
 /// @param dir 任务目录
 /// @param m 当前 manifest（会被原地更新）
+/// @param cancel 取消信号（用于包裹各个长耗时 await，使取消即时生效）
 async fn download(
     app: &AppHandle,
     root: &Path,
     dir: &Path,
     m: &mut DownloadManifest,
+    cancel: &mut watch::Receiver<bool>,
 ) -> Result<(), Stop> {
     let fail = |e: String| Stop::Failed(e);
 
     let info = {
         let api = app.state::<Api>();
-        fetch_play_info(&api, m.video_id, m.ep).await.map_err(fail)?
+        with_cancel(cancel, fetch_play_info(&api, m.video_id, m.ep))
+            .await?
+            .map_err(fail)?
     };
     let video_url = info
         .get("video_url")
@@ -125,11 +157,15 @@ async fn download(
         .ok_or_else(|| Stop::Failed("未获取到视频播放地址".into()))?
         .to_string();
 
-    let (_, master) = fetch_bytes(&video_url).await.map_err(fail)?;
+    let (_, master) = with_cancel(cancel, fetch_bytes(&video_url))
+        .await?
+        .map_err(fail)?;
     let master_text = String::from_utf8_lossy(&master).into_owned();
     let (base, text) = match select_media_playlist_url(&video_url, &master_text) {
         Some(media_url) => {
-            let (_, bytes) = fetch_bytes(&media_url).await.map_err(fail)?;
+            let (_, bytes) = with_cancel(cancel, fetch_bytes(&media_url))
+                .await?
+                .map_err(fail)?;
             (media_url, String::from_utf8_lossy(&bytes).into_owned())
         }
         None => (video_url, master_text),
@@ -141,15 +177,29 @@ async fn download(
     }
 
     if let Some(key_url) = &plan.key {
-        if !segment_already_ok(dir, "key.bin", 1) {
-            let (_, key) = fetch_bytes(key_url).await.map_err(fail)?;
+        if !existing_len(dir, "key.bin").is_some_and(|len| len >= KEY_BYTES) {
+            let (_, key) = with_cancel(cancel, fetch_bytes(key_url))
+                .await?
+                .map_err(fail)?;
             write_atomic(dir, "key.bin", &key).map_err(fail)?;
         }
     }
 
+    // 先统计已完成的分片与字节数，保证首次推送的进度不会闪回 0（断点续传）。
+    let mut pending = Vec::new();
+    let mut done_segments = 0u32;
+    let mut bytes_downloaded = 0u64;
+    for seg in &plan.segments {
+        if segment_already_ok(dir, &seg.file_name, MIN_SEGMENT_BYTES) {
+            done_segments += 1;
+            bytes_downloaded += existing_len(dir, &seg.file_name).unwrap_or(0);
+        } else {
+            pending.push(seg);
+        }
+    }
     m.total_segments = plan.segments.len() as u32;
-    m.done_segments = 0;
-    m.bytes_downloaded = 0;
+    m.done_segments = done_segments;
+    m.bytes_downloaded = bytes_downloaded;
     m.updated_at = now_ms();
     if !save_manifest(root, dir, m) {
         return Err(Stop::Cancelled);
@@ -158,14 +208,7 @@ async fn download(
 
     let sem = Arc::new(Semaphore::new(SEGMENT_CONCURRENCY));
     let mut set: JoinSet<Result<u64, String>> = JoinSet::new();
-    for seg in &plan.segments {
-        // 已存在的分片直接计入进度，不再占用并发名额。
-        if segment_already_ok(dir, &seg.file_name, 1) {
-            let len = existing_len(dir, &seg.file_name).unwrap_or(0);
-            m.done_segments += 1;
-            m.bytes_downloaded += len;
-            continue;
-        }
+    for seg in pending {
         let (sem, url, dir, name) = (
             sem.clone(),
             seg.url.clone(),
@@ -177,16 +220,9 @@ async fn download(
             fetch_segment(url, dir, name).await
         });
     }
-    if m.done_segments > 0 {
-        m.updated_at = now_ms();
-        if !save_manifest(root, dir, m) {
-            return Err(Stop::Cancelled);
-        }
-        emit_progress(app, m);
-    }
 
     // 返回即丢弃 JoinSet，会中止尚未完成的分片任务；已落盘的分片保留以便续传。
-    while let Some(joined) = set.join_next().await {
+    while let Some(joined) = with_cancel(cancel, set.join_next()).await? {
         let len = joined
             .map_err(|e| Stop::Failed(e.to_string()))?
             .map_err(|e| {
@@ -232,10 +268,11 @@ async fn run_inner(
     let Ok(dir) = task_dir(&root, task_id) else { return };
     let Ok(mut m) = read_manifest(&dir) else { return };
 
+    let mut inner_cancel = cancel.clone();
     let outcome = tokio::select! {
         biased;
         _ = wait_cancel(cancel) => Err(Stop::Cancelled),
-        r = download(app, &root, &dir, &mut m) => r,
+        r = download(app, &root, &dir, &mut m, &mut inner_cancel) => r,
     };
 
     // 目录已被删除：静默结束，避免重建目录或推送过期事件。
@@ -272,8 +309,10 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hg-dl-skip-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("seg_0000.ts"), b"abc").unwrap();
-        assert!(segment_already_ok(&dir, "seg_0000.ts", 3));
+        std::fs::write(dir.join("seg_0000.ts"), vec![0x47u8; 188]).unwrap();
+        std::fs::write(dir.join("seg_0002.ts"), b"abc").unwrap();
+        assert!(segment_already_ok(&dir, "seg_0000.ts", 1));
+        assert!(!segment_already_ok(&dir, "seg_0002.ts", 1));
         assert!(!segment_already_ok(&dir, "seg_0001.ts", 1));
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -285,8 +324,11 @@ mod tests {
         assert!(write_atomic(&dir, "seg_0000.ts", b"x").is_err());
         assert!(!dir.exists());
         std::fs::create_dir_all(&dir).unwrap();
-        write_atomic(&dir, "seg_0000.ts", b"xyz").unwrap();
-        assert!(segment_already_ok(&dir, "seg_0000.ts", 3));
+        write_atomic(&dir, "seg_0000.ts", &[1u8; 200]).unwrap();
+        // 覆盖已存在的目标文件。
+        write_atomic(&dir, "seg_0000.ts", &[2u8; 300]).unwrap();
+        assert_eq!(existing_len(&dir, "seg_0000.ts"), Some(300));
+        assert!(segment_already_ok(&dir, "seg_0000.ts", 1));
         assert!(!dir.join("seg_0000.ts.part").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
