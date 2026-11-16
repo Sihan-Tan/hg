@@ -132,7 +132,7 @@ fn dec(s: &str) -> String {
     percent_decode_str(s).decode_utf8_lossy().to_string()
 }
 
-fn absolutize(base: &str, target: &str) -> String {
+pub(crate) fn absolutize(base: &str, target: &str) -> String {
     if target.starts_with("http://") || target.starts_with("https://") {
         return target.to_string();
     }
@@ -145,7 +145,7 @@ fn absolutize(base: &str, target: &str) -> String {
 }
 
 /// 属性列表中的引号内可含逗号，不能直接 split(',')。
-fn hls_attributes(line: &str) -> Option<(&str, Vec<&str>)> {
+pub(crate) fn hls_attributes(line: &str) -> Option<(&str, Vec<&str>)> {
     let (tag, rest) = line.split_once(':')?;
     let mut attributes = Vec::new();
     let mut quoted = false;
@@ -163,7 +163,7 @@ fn hls_attributes(line: &str) -> Option<(&str, Vec<&str>)> {
     Some((tag, attributes))
 }
 
-fn map_uri_attributes(line: &str, mut rewrite: impl FnMut(&str) -> String) -> String {
+pub(crate) fn map_uri_attributes(line: &str, mut rewrite: impl FnMut(&str) -> String) -> String {
     let Some((tag, attributes)) = hls_attributes(line) else {
         return line.to_string();
     };
@@ -255,7 +255,7 @@ fn rewrite_playlist(url: &str, text: &str, prefix: &str) -> String {
     out
 }
 
-fn absolutize_uri_in_attr(base: &str, line: &str) -> String {
+pub(crate) fn absolutize_uri_in_attr(base: &str, line: &str) -> String {
     map_uri_attributes(line, |uri| absolutize(base, uri))
 }
 
