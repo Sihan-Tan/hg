@@ -21,6 +21,7 @@ function pctOf(m: DownloadManifest): number {
 /** 状态文案。 */
 function statusText(m: DownloadManifest): string {
   switch (m.status) {
+    case "queued": return "排队中";
     case "downloading": return `下载中 ${pctOf(m)}% · ${fmtBytes(m.bytes_downloaded)}`;
     case "completed": return `已完成 · ${fmtBytes(m.bytes_downloaded)}`;
     case "failed": return `失败${m.error ? `：${m.error}` : ""}`;
@@ -133,7 +134,7 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
                 </div>
                 <div className="flex-1 min-w-0">
                   <div className="text-[12.5px] font-medium text-on clamp-2 leading-snug">{m.title}</div>
-                  <div className="text-[10px] text-mut mt-1">EP {m.ep}</div>
+                  <div className="text-[10px] text-mut mt-1">EP {m.ep}{m.quality?.label ? ` · ${m.quality.label}` : ""}</div>
                   <div className="mt-1.5 h-[3px] rounded-full bg-s4 overflow-hidden">
                     <div className="h-full rounded-full bg-primary" style={{ width: `${pctOf(m)}%` }} />
                   </div>
@@ -145,7 +146,7 @@ export default function Downloads({ onBack, wide }: { onBack: () => void; wide: 
                         <button onClick={() => void exportMp4(m)} className={`${btn} tonal`}>导出</button>
                       </>
                     )}
-                    {m.status === "downloading" && (
+                    {(m.status === "downloading" || m.status === "queued") && (
                       <button onClick={() => void cancel(m)} className={`${btn} tonal`}>取消</button>
                     )}
                     <button onClick={() => void remove(m)} className={`${btn} text-mut hover:bg-s3`}>删除</button>
