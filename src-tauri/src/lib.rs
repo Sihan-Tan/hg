@@ -53,6 +53,7 @@ pub fn run() {
                 .build(),
         )
         .manage(Api::new())
+        .manage(download::DownloadState::default())
         .setup(|app| {
             if let Ok(dir) = app.path().app_data_dir() {
                 let _ = std::fs::create_dir_all(&dir);
@@ -60,7 +61,9 @@ pub fn run() {
                 net::bind_base(&dir);
                 playback_log::bind(&dir);
                 let state: tauri::State<Api> = app.state();
-                state.session.bind(dir);
+                state.session.bind(dir.clone());
+                let dl: tauri::State<download::DownloadState> = app.state();
+                dl.bind(&dir);
             }
             // macOS 主窗口在此创建：先按系统红绿灯尺寸算出居中位置（见 macos_titlebar.rs）
             #[cfg(target_os = "macos")]
@@ -168,6 +171,11 @@ pub fn run() {
             api::api_like,
             api::api_collect,
             api::api_follow,
+            download::download_list,
+            download::download_start,
+            download::download_cancel,
+            download::download_delete,
+            download::download_find,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

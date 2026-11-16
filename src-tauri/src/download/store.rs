@@ -64,18 +64,18 @@ pub fn validate_local_file(name: &str) -> Result<(), String> {
     Err("invalid local file name".into())
 }
 
-#[allow(dead_code)]
+/// 校验任务 ID 后返回 `root/<task_id>`。
 pub fn task_dir(root: &Path, task_id: &str) -> Result<PathBuf, String> {
     validate_task_id(task_id)?;
     Ok(root.join(task_id))
 }
 
-/// 原子写入：先写临时文件再 `rename` 为 `manifest.json`。
-pub fn write_manifest(task_dir: &Path, m: &DownloadManifest) -> Result<(), String> {
-    validate_task_id(&m.task_id)?;
-    fs::create_dir_all(task_dir).map_err(|e| e.to_string())?;
-    let path = task_dir.join(MANIFEST_FILE);
-    let tmp = task_dir.join(format!("{MANIFEST_FILE}.tmp"));
+/// 原子写入：目录固定为 `task_dir(root, &m.task_id)`，先写临时文件再 `rename` 为 `manifest.json`。
+pub fn write_manifest(root: &Path, m: &DownloadManifest) -> Result<(), String> {
+    let dir = task_dir(root, &m.task_id)?;
+    fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(MANIFEST_FILE);
+    let tmp = dir.join(format!("{MANIFEST_FILE}.tmp"));
     let json = serde_json::to_string_pretty(m).map_err(|e| e.to_string())?;
     fs::write(&tmp, &json).map_err(|e| e.to_string())?;
     fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
@@ -89,7 +89,6 @@ pub fn read_manifest(task_dir: &Path) -> Result<DownloadManifest, String> {
 }
 
 /// 扫描根目录下各子目录的 manifest，跳过无效项，按 `updated_at` 降序。
-#[allow(dead_code)]
 pub fn list_manifests(root: &Path) -> Result<Vec<DownloadManifest>, String> {
     let mut out = Vec::new();
     let entries = fs::read_dir(root).map_err(|e| e.to_string())?;
@@ -102,6 +101,13 @@ pub fn list_manifests(root: &Path) -> Result<Vec<DownloadManifest>, String> {
         if !path.is_dir() {
             continue;
         }
+        let name_ok = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| validate_task_id(n).is_ok());
+        if !name_ok {
+            continue;
+        }
         if let Ok(manifest) = read_manifest(&path) {
             out.push(manifest);
         }
@@ -110,7 +116,6 @@ pub fn list_manifests(root: &Path) -> Result<Vec<DownloadManifest>, String> {
     Ok(out)
 }
 
-#[allow(dead_code)]
 pub fn make_task_id(video_id: i64, ep: u32) -> String {
     let ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -163,7 +168,8 @@ mod tests {
         write_manifest(&dir, &m).unwrap();
         m.done_segments = 4;
         write_manifest(&dir, &m).unwrap();
-        let loaded = read_manifest(&dir).unwrap();
+        let loaded = read_manifest(&dir.join("t1")).unwrap();
+        assert_eq!(list_manifests(&dir).unwrap().len(), 1);
         assert_eq!(loaded.done_segments, 4);
         fs::remove_dir_all(&dir).unwrap();
     }
