@@ -80,7 +80,7 @@ pub fn run() {
                 })
                 .build(),
         )
-        .register_asynchronous_uri_scheme_protocol("hg", |_app, request, responder| {
+        .register_asynchronous_uri_scheme_protocol("hg", |app, request, responder| {
             let request_origin = request
                 .headers()
                 .get("Origin")
@@ -116,8 +116,28 @@ pub fn run() {
             // 自定义协议基址随平台不同，统一定义在 media::LOCAL_ORIGIN
             // （Windows/Android 是 http://<scheme>.localhost，macOS/iOS/Linux 是 <scheme>://localhost）。
             // 它同时是 m3u8 分片/key 改写用的前缀，必须与前端 src/api.ts 的 LOCAL 一致。
+            // 本地离线下载文件（/dl/...）：必须在 media::handle 之前分流，不走网络代理。
+            let dl_root = path
+                .starts_with("/dl/")
+                .then(|| app.app_handle().state::<download::DownloadState>().root());
             tauri::async_runtime::spawn(async move {
-                let mut resp = media::handle(&path, &query, media::LOCAL_ORIGIN).await;
+                let mut resp = match dl_root {
+                    Some(Ok(root)) => tauri::async_runtime::spawn_blocking(move || {
+                        download::serve_local(&path, &root)
+                    })
+                    .await
+                    .unwrap_or_else(|_| {
+                        tauri::http::Response::builder()
+                            .status(500)
+                            .body(Vec::new())
+                            .unwrap()
+                    }),
+                    Some(Err(e)) => tauri::http::Response::builder()
+                        .status(500)
+                        .body(e.into_bytes())
+                        .unwrap(),
+                    None => media::handle(&path, &query, media::LOCAL_ORIGIN).await,
+                };
                 if let Some(origin) =
                     request_origin.and_then(|s| tauri::http::HeaderValue::from_str(&s).ok())
                 {
@@ -176,6 +196,7 @@ pub fn run() {
             download::download_cancel,
             download::download_delete,
             download::download_find,
+            download::export::download_export_mp4,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

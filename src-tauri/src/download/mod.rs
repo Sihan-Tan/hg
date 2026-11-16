@@ -1,8 +1,10 @@
 //! 离线下载：状态、Tauri 命令与单任务锁。
 
+pub mod export;
 mod playlist;
 mod store;
 mod worker;
+pub use export::serve_local;
 #[allow(unused_imports)]
 pub use playlist::*;
 pub use store::*;
