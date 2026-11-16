@@ -3,7 +3,7 @@
 ## 本次加固的行为
 
 - 文章正文通过固定版本 DOMPurify 清洗，并且将 `DOMPurify.sanitize` 作为进入 `dangerouslySetInnerHTML` 前的最终步骤（幂等处理代理图片，避免二次解析差异）。严格模式下只保留必要的 HTML 排版、链接和图片，SVG、MathML、脚本、事件属性、内联样式、非 HTTP(S) URL 及本机/内网主机名均不进入页面；正文容器统一拦截 `<a>` 点击并交由外部打开或复制，防止 WebView 原地导航或弹出无守卫新窗口。
-- 发布版启用 CSP：不允许内联/远端/data URL 脚本，不允许 iframe、表单与页面基址覆盖。Blob 仅用于媒体和 hls.js Worker，不在 `script-src` 中放行。应用主窗口拒绝跳转到远端页面（开发模式下亦限制 `1420` 端口仅允许本机或显式配置的 `TAURI_DEV_HOST`），媒体协议仅向应用来源返回 CORS 授权。
+- 发布版启用 CSP：不允许内联/远端/data URL 脚本，不允许 iframe、表单与页面基址覆盖。Blob 仅用于媒体和 hls.js Worker，不在 `script-src` 中放行。应用主窗口拒绝跳转到远端页面（开发模式下亦限制 `9888` 端口仅允许本机或显式配置的 `TAURI_DEV_HOST`），媒体协议仅向应用来源返回 CORS 授权。
 - 图片、HLS、分片、线路探测、镜像发布页及更新元数据的请求经过统一目标检查。只允许 HTTP(S)，拒绝 URL 中的用户名/密码；按主机和端口缓存已校验并固定 DNS 地址的客户端 30 秒；到期重新检查全部 DNS 结果，混合公私网答案整体拒绝。GET 最多跟随 5 次重定向，每一跳重新检查，禁止 HTTPS 降级到 HTTP。HLS 的子清单、备用音轨、密钥及低延迟分片 URI 也经媒体代理改写，不能绕过目标检查。禁用可从外部 JSON 派生新地址的可选插播/内容引导功能。
 - 业务线路必须是纯 HTTPS origin，不接受路径、查询串、片段或认证信息。密码登录和注册仅允许 `https://huangguoai.com`、`https://huangguoai.ai` 两个固定站点；远端镜像列表不能扩大账号信任范围。镜像保留游客浏览。
 - token 与具体站点 origin 绑定，跨站点切换清除登录状态。在途请求捕获自己的站点快照，不能把旧 token 带到新站点。包含账号信息的业务 POST 不跟随任何重定向，避免 307/308 重发密码。旧版会话没有站点归属，升级后需要重新登录。
@@ -38,7 +38,7 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
 
 需要真联网时显式跑：`cargo test --locked --lib -- --ignored`。其中封面测试要求当次有效的地址，用 `HGHUB_TEST_COVER_URL` 传入；播放链路与线路探测依赖上游实时接口。回归测试不再硬编码带 `auth_key` 时效签名的 URL——旧写法的签名已于 2026-11-03 过期，会让 `cargo test --lib` 稳定失败。
 
-浏览器回归入口为 `tests/html-security.html`。启动 `pnpm dev --host 127.0.0.1` 后，在浏览器打开 `http://127.0.0.1:1420/tests/html-security.html`；结果应为 `passed: 31, failed: 0`。测试使用无害页面变量，覆盖严格及兼容模式的原 SVG 漏洞、混淆 URL、事件属性、命名空间/HTML 变异样本，以及正常排版、懒加载图片、重复清洗和安全链接。
+浏览器回归入口为 `tests/html-security.html`。启动 `pnpm dev --host 127.0.0.1` 后，在浏览器打开 `http://127.0.0.1:9888/tests/html-security.html`；结果应为 `passed: 31, failed: 0`。测试使用无害页面变量，覆盖严格及兼容模式的原 SVG 漏洞、混淆 URL、事件属性、命名空间/HTML 变异样本，以及正常排版、懒加载图片、重复清洗和安全链接。
 
 本次验证包括 macOS 上的前端构建、Rust 编译和本地测试，以及独立 Chromium 的 15 项正文回归与 5 项生产 CSP 检查；没有启动真实 Tauri 应用连接上游，也没有完成 Windows/Android 实机播放和真实 FakeIP/TUN 联调。
 

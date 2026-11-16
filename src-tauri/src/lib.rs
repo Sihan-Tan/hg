@@ -37,7 +37,7 @@ fn allowed_frontend_origin(origin: &str) -> bool {
     cfg!(debug_assertions)
         && url::Url::parse(origin).is_ok_and(|u| {
             u.scheme() == "http"
-                && u.port() == Some(1420)
+                && u.port() == Some(9888)
                 && (!network_policy::strict_security()
                     || u.host_str().is_some_and(allowed_dev_host))
         })

@@ -5,7 +5,7 @@
   "identifier": "com.hghub.huangguo",
   "build": {
     "beforeDevCommand": "pnpm dev",
-    "devUrl": "http://localhost:1420",
+    "devUrl": "http://localhost:9888",
     "beforeBuildCommand": "pnpm build && node scripts/sync-android-icons.mjs",
     "frontendDist": "../dist"
   },

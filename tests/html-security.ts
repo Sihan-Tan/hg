@@ -83,7 +83,7 @@ await test("internal and private links or spoofed proxy images are rejected in s
   fixture.innerHTML = sanitizeHtml(
     '<a href="http://tauri.localhost/tests/html-security.html">t</a>' +
     '<a href="http://hg.localhost/img?u=https://huangguoai.com/a.jpg">h</a>' +
-    '<a href="http://127.0.0.1:1420/">l</a>' +
+    '<a href="http://127.0.0.1:9888/">l</a>' +
     '<img src="http://hg.localhost/img?u=http%3A%2F%2F127.0.0.1%2Fsecret.jpg">'
   );
   assert(!fixture.querySelector("a[href],img"), "internal or private URL survived in strict mode");

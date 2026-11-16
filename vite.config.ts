@@ -16,10 +16,11 @@ export default defineConfig({
     __APP_VERSION__: JSON.stringify(version),
   },
   server: {
-    port: 1420,
+    // 避开本机 Hyper-V/WSL 常占用的 TCP 保留段（例如 1413-1512），否则会出现 EACCES
+    port: 9888,
     strictPort: true,
     host: host || false,
-    hmr: host ? { protocol: "ws", host, port: 1421 } : undefined,
+    hmr: host ? { protocol: "ws", host, port: 9889 } : undefined,
     watch: { ignored: ["**/src-tauri/**"] },
   },
   envPrefix: ["VITE_", "TAURI_ENV_*"],

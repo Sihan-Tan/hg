@@ -75,7 +75,7 @@ sing-box rule-set compile --output rules/hghub.srs rules/hghub.json
 
 `198.18.0.0/15` 是应用为兼容代理而允许的 FakeIP 地址池，不是上游服务专用网段。不能用它替代域名规则，也不要把共享 CDN 的 DNS 解析结果当作固定专用 CIDR。
 
-`hg://localhost`、`hg.localhost`、`ipc.localhost`、`tauri.localhost` 是 WebView 内部协议；`localhost:1420` 是开发服务器，`127.0.0.1:7897` 是代理配置示例。它们均未加入远端代理规则。安全测试中的内网地址、示例域名，以及依赖下载、配置 schema、文档链接也未纳入。
+`hg://localhost`、`hg.localhost`、`ipc.localhost`、`tauri.localhost` 是 WebView 内部协议；`localhost:9888` 是开发服务器，`127.0.0.1:7897` 是代理配置示例。它们均未加入远端代理规则。安全测试中的内网地址、示例域名，以及依赖下载、配置 schema、文档链接也未纳入。
 
 如果代理日志只显示 IP，请先核对域名嗅探、FakeIP 映射恢复或应用使用系统 HTTP 代理的配置；无法恢复域名时，这份域名规则可能无法匹配。
 

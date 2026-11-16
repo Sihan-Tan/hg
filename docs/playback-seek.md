@@ -21,7 +21,7 @@ ffmpeg -hide_banner -loglevel error \
 python3 tests/serve-seek-media.py "$seek_fixture_dir"
 ```
 
-另一个终端运行 `pnpm dev --host 127.0.0.1`，打开 `http://127.0.0.1:1420/tests/player-seek.html`。测试页使用真实 Feed、VideoSurface、PlayerControls 与 hls.js，仅业务数据和媒体协议传输使用本地替身。页面会自动检查闲置时进度条是否仍是点击命中目标，结果写入 `#results`。
+另一个终端运行 `pnpm dev --host 127.0.0.1`，打开 `http://127.0.0.1:9888/tests/player-seek.html`。测试页使用真实 Feed、VideoSurface、PlayerControls 与 hls.js，仅业务数据和媒体协议传输使用本地替身。页面会自动检查闲置时进度条是否仍是点击命中目标，结果写入 `#results`。
 
 检查以下操作：
 
