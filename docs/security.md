@@ -52,4 +52,8 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
 
 本次仅处理审查编号 1、3、5、8；媒体/日志容量上限和 token 明文存储仍需另行处理。外链改用固定版本 `tauri-plugin-opener` 2.7.2（锁定 `open` 5.4.5），HTTP(S) URL 仍经 Rust 地址策略校验，以默认处理器 `with = None` 打开。Windows 路径启用 `shellexecute-on-windows`，通过 `ShellExecuteExW` 传递完整 URL，不经过命令解释器；关闭插件自动接管链接，且不给前端授予 `opener:*` capability，继续统一经过现有校验入口（P1-1）。插件要求 Rust 1.90，项目最低版本声明同步调整。网络错误文本的 UTF-8 截断在改动网络入口时一并改为安全截断。
 
+## 本地下载与导出
+
+视频下载在拉取 playlist、密钥与分片时与在线媒体共用同一套 `network_policy` 目标校验，不另开不受限通道。经 `/dl` 提供的离线文件仅限于应用数据目录 `app_data/downloads/<task_id>/` 下已登记的任务文件；路径校验拦截 `..` 等穿越，不对外部任意路径做文件服务。导出 MP4 时优先由本机 `ffmpeg` 读取该任务目录内的本地 HLS 包（`index.m3u8` 及相对资源），不以远端 CDN URL 作为外部进程的主输入路径，避免绕开代理与严格模式下的联网策略。
+
 参考：[DOMPurify](https://github.com/cure53/DOMPurify)、[Tauri CSP](https://v2.tauri.app/security/csp/)、[reqwest DNS 地址固定接口](https://docs.rs/reqwest/0.12.28/reqwest/struct.ClientBuilder.html#method.resolve_to_addrs)。
