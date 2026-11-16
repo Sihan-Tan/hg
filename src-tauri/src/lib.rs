@@ -64,6 +64,8 @@ pub fn run() {
                 state.session.bind(dir.clone());
                 let dl: tauri::State<download::DownloadState> = app.state();
                 dl.bind(&dir);
+                // 恢复上次遗留的排队任务
+                download::pump(app.handle());
             }
             // macOS 主窗口在此创建：先按系统红绿灯尺寸算出居中位置（见 macos_titlebar.rs）
             #[cfg(target_os = "macos")]
@@ -193,6 +195,7 @@ pub fn run() {
             api::api_follow,
             download::download_list,
             download::download_start,
+            download::download_enqueue,
             download::download_cancel,
             download::download_delete,
             download::download_find,

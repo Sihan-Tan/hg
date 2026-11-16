@@ -9,24 +9,23 @@ pub use export::serve_local;
 pub use playlist::*;
 pub use store::*;
 
-use crate::api::Api;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::watch;
 
 /// 前端订阅的进度事件名。
 pub const PROGRESS_EVENT: &str = "download://progress";
 const BUSY_MSG: &str = "已有下载任务进行中，请等待完成或先取消";
-const STALE_MSG: &str = "存在未完成的下载任务（可能因异常退出），请先在下载列表中取消后再开始新下载";
-
 /// 下载全局状态：下载根目录、当前活动任务、取消信号。
 #[derive(Default)]
 pub struct DownloadState {
     root: Mutex<Option<PathBuf>>,
     active: Mutex<Option<String>>,
     cancel: Mutex<Option<watch::Sender<bool>>>,
+    /// 入队临界区锁：保证并发 `download_enqueue` 的去重判断与落盘原子。
+    enqueue_lock: Mutex<()>,
 }
 
 impl DownloadState {
@@ -48,15 +47,91 @@ impl DownloadState {
             .ok_or_else(|| "下载目录尚未初始化".to_string())
     }
 
-    /// 检查是否允许开始新下载（已有活动任务时拒绝）。
+    /// 当前是否有活动下载任务。
+    pub(crate) fn is_busy(&self) -> bool {
+        self.active.lock().unwrap().is_some()
+    }
+
+    /// 批量入队：同一视频同一集已 Completed / Queued / Downloading 则跳过，
+    /// 否则写入 `Queued` manifest（带清晰度）。入队不受忙碌状态限制。
     ///
-    /// @param _video_id 视频 ID（预留）
-    /// @param _ep 集数（预留）
-    pub fn ensure_can_start(&self, _video_id: i64, _ep: u32) -> Result<(), String> {
-        if self.active.lock().unwrap().is_some() {
-            return Err(BUSY_MSG.into());
+    /// @param video_id 视频 ID
+    /// @param episodes 集数列表
+    /// @param title 标题
+    /// @param cover 封面
+    /// @param quality 目标清晰度（`None` 表示由 worker 选择最高档）
+    /// @param now 基准时间戳（毫秒）；第 i 个新任务的 `created_at` 为 `now + i`，保证队列顺序稳定
+    pub(crate) fn enqueue_batch(
+        &self,
+        video_id: i64,
+        episodes: &[u32],
+        title: &str,
+        cover: Option<&str>,
+        quality: Option<&QualityInfo>,
+        now: i64,
+    ) -> Result<EnqueueReport, String> {
+        let _guard = self.enqueue_lock.lock().unwrap();
+        let root = self.root()?;
+        let mut list = list_manifests(&root)?;
+        let mut report = EnqueueReport {
+            enqueued: Vec::new(),
+            skipped: 0,
+        };
+        for &ep in episodes {
+            if find_blocking(&list, video_id, ep).is_some() {
+                report.skipped += 1;
+                continue;
+            }
+            let created_at = now + report.enqueued.len() as i64;
+            let manifest = DownloadManifest {
+                task_id: make_task_id(video_id, ep),
+                video_id,
+                ep,
+                title: title.to_string(),
+                cover: cover.map(str::to_string),
+                status: DownloadStatus::Queued,
+                error: None,
+                total_segments: 0,
+                done_segments: 0,
+                bytes_downloaded: 0,
+                created_at,
+                updated_at: created_at,
+                quality: quality.cloned(),
+            };
+            write_manifest(&root, &manifest)?;
+            report.enqueued.push(manifest.task_id.clone());
+            list.push(manifest);
         }
-        Ok(())
+        Ok(report)
+    }
+
+    /// 单线调度核心：空闲时取最早 `Queued`，占锁并置为 `Downloading`。
+    ///
+    /// @returns 被启动的 manifest 与取消信号；忙碌或无排队任务时为 `None`
+    pub(crate) fn take_next(
+        &self,
+    ) -> Result<Option<(DownloadManifest, watch::Receiver<bool>)>, String> {
+        if self.is_busy() {
+            return Ok(None);
+        }
+        let root = self.root()?;
+        let list = list_manifests(&root)?;
+        let Some(next) = next_queued(&list) else {
+            return Ok(None);
+        };
+        let mut m = next.clone();
+        // 并发 pump 时 acquire 原子保证只有一个胜出，失败方视为无事可做。
+        let Ok(rx) = self.acquire(&m.task_id) else {
+            return Ok(None);
+        };
+        m.status = DownloadStatus::Downloading;
+        m.error = None;
+        m.updated_at = now_ms();
+        if let Err(e) = write_manifest(&root, &m) {
+            self.release(&m.task_id);
+            return Err(e);
+        }
+        Ok(Some((m, rx)))
     }
 
     /// 原子地占用单任务锁并登记取消信号；已有活动任务时返回错误。
@@ -105,30 +180,55 @@ impl DownloadState {
     }
 }
 
-/// 崩溃恢复判定：磁盘上存在 `Downloading` 记录但内存中无活动任务时调用。
-///
-/// - 无残留任务：`Ok(None)`，正常新建任务；
-/// - 残留任务中有同一视频同一集：`Ok(Some(manifest))`，复用其 task_id 续传；
-/// - 否则（仅存在其它视频/集的残留任务）：拒绝开始。
+/// 批量入队结果。
+#[derive(Debug, Serialize)]
+pub struct EnqueueReport {
+    /// 新建的排队任务 ID（按入队顺序）。
+    pub enqueued: Vec<String>,
+    /// 因已完成 / 排队中 / 下载中而跳过的集数。
+    pub skipped: u32,
+}
+
+/// 查找同一视频同一集上“阻止重复入队”的记录：Completed / Queued / Downloading。
 ///
 /// @param list 磁盘上全部 manifest
 /// @param video_id 视频 ID
 /// @param ep 集数
-fn pick_resumable(
-    list: &[DownloadManifest],
-    video_id: i64,
-    ep: u32,
-) -> Result<Option<DownloadManifest>, String> {
-    let mut stale = list
-        .iter()
-        .filter(|m| m.status == DownloadStatus::Downloading)
-        .peekable();
-    if stale.peek().is_none() {
-        return Ok(None);
-    }
-    match stale.find(|m| m.video_id == video_id && m.ep == ep) {
-        Some(m) => Ok(Some(m.clone())),
-        None => Err(STALE_MSG.into()),
+fn find_blocking(list: &[DownloadManifest], video_id: i64, ep: u32) -> Option<&DownloadManifest> {
+    list.iter().find(|m| {
+        m.video_id == video_id
+            && m.ep == ep
+            && matches!(
+                m.status,
+                DownloadStatus::Completed | DownloadStatus::Queued | DownloadStatus::Downloading
+            )
+    })
+}
+
+/// 取最早入队（`created_at` 最小，同刻按集数、task_id 稳定排序）的 `Queued` 任务。
+///
+/// @param list 磁盘上全部 manifest
+fn next_queued(list: &[DownloadManifest]) -> Option<&DownloadManifest> {
+    list.iter()
+        .filter(|m| m.status == DownloadStatus::Queued)
+        .min_by(|a, b| {
+            (a.created_at, a.ep, &a.task_id).cmp(&(b.created_at, b.ep, &b.task_id))
+        })
+}
+
+/// 启动 worker 并推送初始进度；worker 结束释放锁后会再次 `pump`。
+fn spawn_worker(app: &AppHandle, m: &DownloadManifest, cancel_rx: watch::Receiver<bool>) {
+    emit_progress(app, m);
+    tauri::async_runtime::spawn(worker::run(app.clone(), m.task_id.clone(), cancel_rx));
+}
+
+/// 单线调度：无活动任务时，取最早 `Queued` → 占锁 → `Downloading` → 启动 worker。
+///
+/// 忙碌或队列为空时什么也不做；读写磁盘失败仅忽略（下次 pump 重试）。
+pub(crate) fn pump(app: &AppHandle) {
+    let state = app.state::<DownloadState>();
+    if let Ok(Some((m, rx))) = state.take_next() {
+        spawn_worker(app, &m, rx);
     }
 }
 
@@ -194,75 +294,94 @@ pub fn download_find(
         .or(first))
 }
 
-/// 开始下载：已完成则直接返回；否则创建任务目录与 manifest、占用单任务锁并启动 worker。
+/// 批量入队：同视频同集已完成 / 排队 / 下载中则跳过，其余写入 `Queued`；随后触发 pump。
+///
+/// 入队从不因忙碌而被拒绝，单线并发由 `acquire` 保证。
+#[tauri::command]
+pub fn download_enqueue(
+    app: AppHandle,
+    state: State<'_, DownloadState>,
+    video_id: i64,
+    episodes: Vec<u32>,
+    title: String,
+    cover: Option<String>,
+    quality: Option<QualityInfo>,
+) -> Result<EnqueueReport, String> {
+    let report = state.enqueue_batch(
+        video_id,
+        &episodes,
+        &title,
+        cover.as_deref(),
+        quality.as_ref(),
+        now_ms(),
+    )?;
+    for id in &report.enqueued {
+        if let Ok(dir) = task_dir(&state.root()?, id) {
+            if let Ok(m) = read_manifest(&dir) {
+                emit_progress(&app, &m);
+            }
+        }
+    }
+    pump(&app);
+    Ok(report)
+}
+
+/// 开始下载单集（兼容旧接口）：已完成直接返回；已在队列/下载中返回其 task_id；
+/// 磁盘残留 `Downloading`（崩溃恢复）且空闲时同集续传；否则入队并 pump。
 #[tauri::command]
 pub async fn download_start(
     app: AppHandle,
     state: State<'_, DownloadState>,
-    _api: State<'_, Api>,
     video_id: i64,
     ep: u32,
     title: String,
     cover: Option<String>,
 ) -> Result<StartResult, String> {
     let root = state.root()?;
-    if let Some(done) = list_manifests(&root)?
-        .into_iter()
-        .find(|m| m.video_id == video_id && m.ep == ep && m.status == DownloadStatus::Completed)
-    {
+    let list = list_manifests(&root)?;
+    if let Some(existing) = find_blocking(&list, video_id, ep) {
+        if existing.status == DownloadStatus::Completed {
+            return Ok(StartResult {
+                task_id: existing.task_id.clone(),
+                already_completed: true,
+            });
+        }
+        // 内存无活动任务却有磁盘 Downloading（崩溃恢复）：同集复用 task_id 续传。
+        if existing.status == DownloadStatus::Downloading && !state.is_busy() {
+            let mut resumed = existing.clone();
+            if let Ok(rx) = state.acquire(&resumed.task_id) {
+                resumed.error = None;
+                resumed.updated_at = now_ms();
+                let _ = write_manifest(&root, &resumed);
+                spawn_worker(&app, &resumed, rx);
+                return Ok(StartResult {
+                    task_id: resumed.task_id,
+                    already_completed: false,
+                });
+            }
+        }
+        let task_id = existing.task_id.clone();
+        pump(&app);
         return Ok(StartResult {
-            task_id: done.task_id,
-            already_completed: true,
+            task_id,
+            already_completed: false,
         });
     }
-    state.ensure_can_start(video_id, ep)?;
 
-    // 内存无活动任务却有磁盘 Downloading 记录（崩溃恢复）：同集复用 task_id 续传，其它拒绝。
-    let list = list_manifests(&root)?;
-    let (manifest, cancel_rx) = if let Some(mut resumed) = pick_resumable(&list, video_id, ep)? {
-        let rx = state.acquire(&resumed.task_id)?;
-        resumed.error = None;
-        resumed.updated_at = now_ms();
-        let _ = write_manifest(&root, &resumed);
-        (resumed, rx)
-    } else {
-        let task_id = make_task_id(video_id, ep);
-        let now = now_ms();
-        let manifest = DownloadManifest {
-            task_id: task_id.clone(),
-            video_id,
-            ep,
-            title,
-            cover,
-            status: DownloadStatus::Downloading,
-            error: None,
-            total_segments: 0,
-            done_segments: 0,
-            bytes_downloaded: 0,
-            created_at: now,
-            updated_at: now,
-            quality: None,
-        };
-        write_manifest(&root, &manifest)?;
-        let rx = match state.acquire(&task_id) {
-            Ok(rx) => rx,
-            Err(e) => {
-                let _ = std::fs::remove_dir_all(task_dir(&root, &task_id)?);
-                return Err(e);
-            }
-        };
-        (manifest, rx)
-    };
-    let task_id = manifest.task_id.clone();
-    emit_progress(&app, &manifest);
-    tauri::async_runtime::spawn(worker::run(app, task_id.clone(), cancel_rx));
+    let report = state.enqueue_batch(video_id, &[ep], &title, cover.as_deref(), None, now_ms())?;
+    let task_id = report
+        .enqueued
+        .into_iter()
+        .next()
+        .ok_or_else(|| "入队失败".to_string())?;
+    pump(&app);
     Ok(StartResult {
         task_id,
         already_completed: false,
     })
 }
 
-/// 取消下载：活动任务发送取消信号；非活动但仍标记为下载中的残留任务直接置为 `Cancelled`。
+/// 取消下载：活动任务发送取消信号；排队中或残留 `Downloading` 的非活动任务直接置为 `Cancelled`。
 #[tauri::command]
 pub fn download_cancel(
     app: AppHandle,
@@ -276,7 +395,7 @@ pub fn download_cancel(
     let root = state.root()?;
     let dir = task_dir(&root, &task_id)?;
     if let Ok(mut m) = read_manifest(&dir) {
-        if m.status == DownloadStatus::Downloading {
+        if matches!(m.status, DownloadStatus::Queued | DownloadStatus::Downloading) {
             m.status = DownloadStatus::Cancelled;
             m.updated_at = now_ms();
             write_manifest(&root, &m)?;
@@ -303,15 +422,91 @@ pub fn download_delete(state: State<'_, DownloadState>, task_id: String) -> Resu
 mod tests {
     use super::*;
 
-    #[test]
-    fn rejects_second_active_download() {
-        let root = std::env::temp_dir().join(format!("hg-dl-lock-{}", std::process::id()));
+    /// 创建独立临时根目录与绑定该目录的 state。
+    fn temp_state(tag: &str) -> (PathBuf, DownloadState) {
+        let root = std::env::temp_dir().join(format!("hg-dl-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
-        let state = DownloadState::new_for_test(root.clone());
+        (root.clone(), DownloadState::new_for_test(root))
+    }
+
+    #[test]
+    fn enqueue_allowed_when_busy_but_second_acquire_blocked() {
+        let (root, state) = temp_state("enq-busy");
         state.set_active_for_test(Some("t-busy".into()));
-        let err = state.ensure_can_start(1, 1).expect_err("must reject");
-        assert!(err.contains("等待") || err.contains("下载"));
+        let r = state.enqueue_batch(1, &[1, 2], "t", None, None, 100).unwrap();
+        assert_eq!(r.enqueued.len(), 2);
+        assert!(state.take_next().unwrap().is_none(), "busy: pump must not start");
+        assert!(state.acquire("other").is_err());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn enqueue_skips_completed_queued_and_downloading_but_not_failed() {
+        use DownloadStatus::*;
+        let (root, state) = temp_state("enq-skip");
+        for (id, ep, st) in [("c", 1, Completed), ("d", 2, Downloading), ("f", 3, Failed), ("x", 4, Cancelled)] {
+            write_manifest(&root, &mf(id, 1, ep, st)).unwrap();
+        }
+        // ep1 完成、ep2 下载中 → 跳过；ep3 失败、ep4 取消、ep5 新增 → 入队；ep5 重复出现 → 跳过
+        let q = QualityInfo {
+            label: "720p".into(),
+            bandwidth: 1_000_000,
+            resolution: None,
+        };
+        let r = state
+            .enqueue_batch(1, &[1, 2, 3, 4, 5, 5], "t", Some("c.jpg"), Some(&q), 10)
+            .unwrap();
+        assert_eq!(r.enqueued.len(), 3);
+        assert_eq!(r.skipped, 3);
+        // 再次入队同批：全部因 Queued/Completed/Downloading 跳过
+        let again = state.enqueue_batch(1, &[1, 2, 3, 4, 5], "t", None, None, 20).unwrap();
+        assert!(again.enqueued.is_empty());
+        assert_eq!(again.skipped, 5);
+        let list = list_manifests(&root).unwrap();
+        let queued: Vec<_> = list.iter().filter(|m| m.status == Queued).collect();
+        assert_eq!(queued.len(), 3);
+        assert!(queued.iter().all(|m| m.quality.as_ref() == Some(&q)));
+        assert!(queued.iter().all(|m| m.cover.as_deref() == Some("c.jpg")));
+        // 其它视频同集不受影响
+        let other = state.enqueue_batch(2, &[1], "t", None, None, 30).unwrap();
+        assert_eq!(other.enqueued.len(), 1);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn next_queued_picks_oldest_created_at() {
+        use DownloadStatus::*;
+        let mut a = mf("a", 1, 1, Queued);
+        a.created_at = 5;
+        let mut b = mf("b", 1, 2, Queued);
+        b.created_at = 2;
+        let mut c = mf("c", 1, 3, Downloading);
+        c.created_at = 1;
+        assert_eq!(next_queued(&[a.clone(), b, c]).unwrap().task_id, "b");
+        assert!(next_queued(&[mf("d", 1, 1, Completed)]).is_none());
+        // 同刻按集数稳定排序
+        let mut e = mf("e", 1, 9, Queued);
+        e.created_at = 5;
+        assert_eq!(next_queued(&[e, a]).unwrap().task_id, "a");
+    }
+
+    #[test]
+    fn take_next_starts_oldest_then_blocks_until_release() {
+        let (root, state) = temp_state("take-next");
+        let r = state.enqueue_batch(1, &[3, 1, 2], "t", None, None, 100).unwrap();
+        // 入队顺序即 created_at 顺序：ep3, ep1, ep2
+        let (m, _rx) = state.take_next().unwrap().expect("start first");
+        assert_eq!(m.task_id, r.enqueued[0]);
+        assert_eq!(m.status, DownloadStatus::Downloading);
+        assert_eq!(
+            read_manifest(&task_dir(&root, &m.task_id).unwrap()).unwrap().status,
+            DownloadStatus::Downloading
+        );
+        assert!(state.take_next().unwrap().is_none(), "已有活动任务不得再启动");
+        state.release(&m.task_id);
+        let (m2, _rx2) = state.take_next().unwrap().expect("start second");
+        assert_eq!(m2.task_id, r.enqueued[1]);
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -331,17 +526,6 @@ mod tests {
             updated_at: 0,
             quality: None,
         }
-    }
-
-    #[test]
-    fn pick_resumable_reuses_same_episode_and_refuses_others() {
-        use DownloadStatus::*;
-        assert!(pick_resumable(&[mf("a", 1, 1, Failed)], 1, 1).unwrap().is_none());
-        let same = pick_resumable(&[mf("a", 1, 1, Downloading)], 1, 1).unwrap();
-        assert_eq!(same.unwrap().task_id, "a");
-        assert!(pick_resumable(&[mf("a", 2, 1, Downloading)], 1, 1).is_err());
-        let mixed = [mf("b", 2, 1, Downloading), mf("a", 1, 1, Downloading)];
-        assert_eq!(pick_resumable(&mixed, 1, 1).unwrap().unwrap().task_id, "a");
     }
 
     #[test]

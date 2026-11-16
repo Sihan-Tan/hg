@@ -256,6 +256,8 @@ pub async fn run(app: AppHandle, task_id: String, mut cancel: watch::Receiver<bo
     let state = app.state::<DownloadState>();
     run_inner(&app, &state, &task_id, &mut cancel).await;
     state.release(&task_id);
+    // 释放单任务锁后继续消化队列（含任务被删除/取消后的情形）。
+    super::pump(&app);
 }
 
 async fn run_inner(
