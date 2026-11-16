@@ -31,14 +31,14 @@ export type DownloadProgressEvent = {
 export const downloadsApi = {
   list: () => invoke<DownloadManifest[]>("download_list"),
   find: (videoId: number, ep: number) =>
-    invoke<DownloadManifest | null>("download_find", { video_id: videoId, ep }),
+    invoke<DownloadManifest | null>("download_find", { videoId, ep }),
   start: (videoId: number, ep: number, title: string, cover?: string | null) =>
     invoke<{ task_id: string; already_completed: boolean }>("download_start", {
-      video_id: videoId, ep, title, cover: cover ?? null,
+      videoId, ep, title, cover: cover ?? null,
     }),
-  cancel: (taskId: string) => invoke<void>("download_cancel", { task_id: taskId }),
-  delete: (taskId: string) => invoke<void>("download_delete", { task_id: taskId }),
-  exportMp4: (taskId: string) => invoke<string>("download_export_mp4", { task_id: taskId }),
+  cancel: (taskId: string) => invoke<void>("download_cancel", { taskId }),
+  delete: (taskId: string) => invoke<void>("download_delete", { taskId }),
+  exportMp4: (taskId: string) => invoke<string>("download_export_mp4", { taskId }),
 };
 
 export const localDownloadSrc = (taskId: string) =>
