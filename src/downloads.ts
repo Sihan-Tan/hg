@@ -2,7 +2,22 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { LOCAL } from "./api";
 
-export type DownloadStatus = "downloading" | "completed" | "failed" | "cancelled";
+/** 清晰度档位信息 */
+export type QualityInfo = {
+  label: string;
+  bandwidth: number;
+  resolution?: string | null;
+};
+
+/** 后端返回的清晰度变体，含可直接播放的子播放列表 url */
+export type VariantInfo = QualityInfo & { url: string };
+
+export type DownloadStatus =
+  | "queued"
+  | "downloading"
+  | "completed"
+  | "failed"
+  | "cancelled";
 
 export type DownloadManifest = {
   task_id: string;
@@ -11,6 +26,7 @@ export type DownloadManifest = {
   title: string;
   cover?: string | null;
   status: DownloadStatus;
+  quality?: QualityInfo | null;
   error?: string | null;
   total_segments: number;
   done_segments: number;
@@ -36,6 +52,23 @@ export const downloadsApi = {
     invoke<{ task_id: string; already_completed: boolean }>("download_start", {
       videoId, ep, title, cover: cover ?? null,
     }),
+  /**
+   * 批量入队下载（单线顺序执行）。
+   * @param quality 目标清晰度，null 表示后端默认选档
+   */
+  enqueue: (
+    videoId: number,
+    episodes: number[],
+    title: string,
+    cover: string | null | undefined,
+    quality: QualityInfo | null,
+  ) =>
+    invoke<{ enqueued: string[]; skipped: number }>("download_enqueue", {
+      videoId, episodes, title, cover: cover ?? null, quality,
+    }),
+  /** 查询某集可用清晰度（含 url，播放切换用） */
+  qualities: (videoId: number, ep: number) =>
+    invoke<VariantInfo[]>("download_qualities", { videoId, ep }),
   cancel: (taskId: string) => invoke<void>("download_cancel", { taskId }),
   delete: (taskId: string) => invoke<void>("download_delete", { taskId }),
   exportMp4: (taskId: string) => invoke<string>("download_export_mp4", { taskId }),
